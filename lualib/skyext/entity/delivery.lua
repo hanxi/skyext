@@ -209,7 +209,7 @@ function M:_retry(entity)
 end
 
 -- 实体不存在（类型没开 auto_create、库里也没有这份文档）时，发给它的 pending 消息
--- 永远投不出去，又不会过期（TTL 索引只清已投递的）。整批移进死信队列，
+-- 永远投不出去，也不应自动过期。整批移进死信队列，
 -- 文档后来补上了还能用 dlq_replay 重放。调用方必须已经持有该实体的 gate
 function M:_dead_letter_missing(entity_id)
     local rmsg = reliable_msg()

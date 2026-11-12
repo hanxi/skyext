@@ -95,7 +95,9 @@ local function new_harness(opts)
                 opts.on_newservice(h, name, ...)
             end
             next_addr = next_addr + 1
-            h.agents[#h.agents + 1] = next_addr
+            if name == "entity_agent" then
+                h.agents[#h.agents + 1] = next_addr
+            end
             return next_addr
         end,
         call = function(addr, _, cmd, arg)
@@ -298,6 +300,7 @@ t.describe("entity_agentmgr 两段式启动", function()
             "newservice:entity_agent",
             "call:start",
             "uniqueservice:entity_dlq",
+            "newservice:entity_delivery_worker",
             "cluster_register:entity:role",
         })
         t.expect(h.CMD.is_ready()).to.equal(true)
@@ -339,11 +342,11 @@ t.describe("entity_agentmgr 两段式启动", function()
         t.expect(#h.agents).to.equal(2)
     end)
 
-    t.it("does not publish a type when its outbox recovery worker cannot start", function()
+    t.it("does not publish a persistent type when its delivery recovery worker cannot start", function()
         local h = new_harness({
-            type_config = { agent_count = 1, operations_field = "operations" },
+            type_config = { agent_count = 1 },
             on_newservice = function(_, name)
-                if name == "entity_operations_worker" then
+                if name == "entity_delivery_worker" then
                     error("worker boot failed")
                 end
             end,
@@ -358,6 +361,13 @@ t.describe("entity_agentmgr 两段式启动", function()
             h.CMD.start()
         end).to
             .throw("worker boot failed")
+    end)
+
+    t.it("does not start durable delivery services for memory entities", function()
+        local h = new_harness({ type_config = { storage = "memory", agent_count = 1 } })
+        t.expect(h.CMD.start()).to.equal(true)
+        t.expect(index_of(h.events, "newservice:entity_delivery_worker")).to.be_nil()
+        t.expect(index_of(h.events, "uniqueservice:entity_dlq")).to.be_nil()
     end)
 
     t.it("重复 start 是安全的：已就绪时直接返回，不再创建 agent", function()
@@ -429,7 +439,8 @@ t.describe("entity_agentmgr 停服", function()
         h.shutdown_replies = { 0, 0 }
         t.expect(h.CMD.shutdown(10)).to.equal(0)
         -- fork 在桩里内联执行，最后一个 agent 回来时会多出一次（没人等的）wakeup
-        t.expect(h.events).to.equal({ "cluster_unregister:entity:role", "call:shutdown", "call:shutdown", "wakeup" })
+        t.expect(h.events).to
+            .equal({ "call:stop", "cluster_unregister:entity:role", "call:shutdown", "call:shutdown", "wakeup" })
         t.expect(h.CMD.is_ready()).to.equal(false)
     end)
 
@@ -437,7 +448,7 @@ t.describe("entity_agentmgr 停服", function()
         local h = started()
         h.shutdown_replies = { 1, 0, 0, 0 }
         t.expect(h.CMD.shutdown(10)).to.equal(0)
-        t.expect(index_of(h.events, "sleep")).to.equal(5)
+        t.expect(index_of(h.events, "sleep")).to.equal(6)
         t.expect(#h.shutdown_replies).to.equal(0)
     end)
 

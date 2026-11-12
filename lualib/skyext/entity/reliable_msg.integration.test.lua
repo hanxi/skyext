@@ -128,6 +128,8 @@ t.describe("MongoDB reliable message integration", function()
         end
         t.expect(by_name.pending_seq.key.seq).to.equal(1)
         t.expect(by_name.msg_id.unique).to.equal(true)
+        t.expect(by_name.pending_targets.key.status).to.equal(1)
+        t.expect(by_name.pending_targets.key.target_id).to.equal(1)
 
         for i = 1, 5 do
             local _, seq = h.msg.save("role", 7, "cmd" .. i, { i })

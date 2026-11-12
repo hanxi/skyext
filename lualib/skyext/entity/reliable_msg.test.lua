@@ -512,7 +512,7 @@ t.describe("reliable_msg", function()
                 created[#created + 1] = { keys = keys, options = options }
             end
             reliable_msg.ensure_indexes()
-            t.expect(#created).to.equal(4)
+            t.expect(#created).to.equal(5)
             t.expect(created[1].keys.name).to.equal("operation_key")
             t.expect(created[1].keys.sparse).to.equal(true)
             t.expect(created[1].keys.unique).to.equal(true)
@@ -524,6 +524,31 @@ t.describe("reliable_msg", function()
             t.expect(created[3].keys.name).to.equal("dead_time")
             t.expect(created[3].keys[1]).to.equal({ status = 1 })
             t.expect(created[3].keys[2]).to.equal({ dead_time = 1 })
+            t.expect(created[4].keys.name).to.equal("pending_targets")
+            t.expect(created[4].keys[1]).to.equal({ target_type = 1 })
+            t.expect(created[4].keys[2]).to.equal({ status = 1 })
+            t.expect(created[4].keys[3]).to.equal({ target_id = 1 })
+        end)
+    end)
+
+    t.describe("pending target recovery", function()
+        t.it("deduplicates targets and advances beyond an entity with more than one page of messages", function()
+            local coll = msg_coll()
+            for i = 1, reliable_msg.DEFAULT_PAGE_SIZE + 5 do
+                coll.docs[#coll.docs + 1] = { target_type = "role", target_id = 7, status = 0, seq = i }
+            end
+            coll.docs[#coll.docs + 1] = { target_type = "role", target_id = 9, status = 0 }
+            coll.docs[#coll.docs + 1] = { target_type = "role", target_id = 8, status = 1 }
+            coll.docs[#coll.docs + 1] = { target_type = "other", target_id = 8, status = 0 }
+            local targets, cursor = reliable_msg.pending_targets("role")
+            t.expect(targets).to.equal({ 7 })
+            t.expect(cursor).to.equal(7)
+            targets, cursor = reliable_msg.pending_targets("role", cursor)
+            t.expect(targets).to.equal({ 9 })
+            t.expect(cursor).to.be_nil()
+            local query = calls_of(coll, "find_many")[1]
+            t.expect(query.b.projection).to.equal({ target_id = 1 })
+            t.expect(query.b.limit).to.equal(reliable_msg.DEFAULT_PAGE_SIZE)
         end)
     end)
 

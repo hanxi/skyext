@@ -196,5 +196,13 @@ t.describe("multi-node framework foundation", function()
         end)
         t.expect(rpc(controls[2], "call", first, "transfer", "transfer:1", second, 30)).to.equal(70)
         t.expect(rpc(controls[2], "call", second, "snapshot").coins).to.equal(130)
+
+        -- 接收实体卸载后，丢失即时唤醒的队列消息也必须自主恢复。
+        -- 只读 MongoDB 检查结果，避免 router.call 顺带加载实体掩盖恢复缺口。
+        t.expect(rpc(controls[2], "unload", second)).to.equal(true)
+        rpc(controls[2], "enqueue", second, "lost-wakeup:" .. unique, 7)
+        wait_for(function()
+            return rpc(controls[2], "stored", second) == 137
+        end)
     end)
 end)

@@ -124,6 +124,9 @@ local function harness(opts)
         h.events[#h.events + 1] = "replay"
     end
     fake_session.cmds = { ping = function() end }
+    function fake_session.push_encoded(e, packet)
+        h.pushed = { entity = e, packet = packet }
+    end
     function fake_session.unbind(key)
         local e = h.bound[key]
         h.bound[key] = nil
@@ -257,6 +260,35 @@ local function harness(opts)
 end
 
 t.describe("entity_agent serialized ingress", function()
+    t.it("checks membership inside the entity queue before delivering a shared broadcast packet", function()
+        local h = harness()
+        h.entity.channels = { team = 2 }
+        local done = false
+        local original_push = h.CMD.channel_push
+        original_push({ { id = 7, token = 1 } }, "team", "OLD")
+        skynet.sleep(1)
+        t.expect(h.pushed).to.be_nil()
+        skynet.fork(function()
+            h.mgr:with_entity(7, function()
+                original_push({ { id = 7, token = 2 } }, "team", "SHARED")
+                skynet.sleep(2)
+                t.expect(h.pushed).to.be_nil()
+                h.entity.channels.team = nil
+            end)
+            done = true
+        end)
+        while not done do
+            skynet.sleep(1)
+        end
+        skynet.sleep(1)
+        t.expect(h.pushed).to.be_nil()
+        h.entity.channels.team = 3
+        original_push({ { id = 7, token = 3 } }, "team", "CURRENT")
+        skynet.sleep(1)
+        t.expect(h.pushed.packet).to.equal("CURRENT")
+        t.expect(h.pushed.entity).to.equal(h.entity)
+    end)
+
     t.it("runs RPC handlers through the entity gate and preserves multiple return values", function()
         local h = harness()
         t.expect(table.pack(h.CMD.entity_call(7, "change", "new"))).to.equal({ true, "new", nil, 3, n = 4 })

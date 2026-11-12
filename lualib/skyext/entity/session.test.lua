@@ -106,6 +106,7 @@ local function harness(opts)
             h.sender = sender
         end,
         encode_notify = function(name, msg)
+            h.encodes = (h.encodes or 0) + 1
             return "PACK:" .. name .. ":" .. tostring(msg and msg.id or "")
         end,
     }
@@ -529,6 +530,29 @@ t.describe("session disconnect", function()
 end)
 
 t.describe("session downstream counting", function()
+    t.it("shares encoded bytes while keeping independent counts, acknowledgements and offline replay", function()
+        local h = harness()
+        local other = { type_name = "role", id = 8 }
+        local _, key = bind(h, 9)
+        bind(h, 10, SELF_NODE, other)
+        h.session.push(h.entity, "mail_notify", { id = 0 })
+        h.session.unbind(key)
+        local packet = "SHARED:notification"
+        t.expect(h.session.push_encoded(h.entity, packet)).to.equal(false)
+        t.expect(h.session.push_encoded(other, packet)).to.equal(true)
+        t.expect(h.encodes).to.equal(1)
+        t.expect(h.entity.session_io.sent).to.equal(2)
+        t.expect(other.session_io.sent).to.equal(1)
+        h.session.ack(other, 1)
+        t.expect(other.session_io.out_buf[1]).to.be_nil()
+        t.expect(h.entity.session_io.out_buf[2]).to.equal(packet)
+        t.expect(h.session.resume(SELF_NODE, GATE, 11, h.entity, OWNER, h.entity.session_io.nonce, 1)).to
+            .equal(errcode.OK)
+        h.gate_ops = {}
+        h.session.replay(h.entity)
+        t.expect(pushes(h)).to.equal({ packet })
+    end)
+
     t.it("counts and buffers every push, and writes it to the gate when online", function()
         local h = harness()
         bind(h, 9)

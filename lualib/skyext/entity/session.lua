@@ -464,7 +464,12 @@ function M.push(entity, name, msg)
     if not entity.session_io then
         return false
     end
-    return record_and_send(entity, require("skyext.sproto_api").encode_notify(name, msg))
+    return M.push_encoded(entity, require("skyext.sproto_api").encode_notify(name, msg))
+end
+
+-- 同一通知可共享编码字节；每个会话仍单独计数、缓存并发送到当前连接。
+function M.push_encoded(entity, packet)
+    return record_and_send(entity, packet)
 end
 
 -- 传输层协议，和业务协议一样进实体的串行队列，但实现在会话层。

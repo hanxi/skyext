@@ -313,8 +313,8 @@ function CMD.session_closed(gate_node, fd)
     end
 end
 
--- 广播仍走实体串行队列与 session.push，保留下行计数和断线重放。
-function CMD.channel_push(members, key, name, args)
+-- 广播仍走实体串行队列与会话发送收口，保留下行计数和断线重放。
+function CMD.channel_push(members, key, packet)
     if not session then
         return
     end
@@ -322,7 +322,7 @@ function CMD.channel_push(members, key, name, args)
         skynet.fork(function()
             local ok, err = pcall(entitymgr.with_loaded_entity, entitymgr, member.id, function(entity)
                 if entity.channels and entity.channels[key] == member.token then
-                    session.push(entity, name, args)
+                    session.push_encoded(entity, packet)
                 end
             end)
             if not ok then

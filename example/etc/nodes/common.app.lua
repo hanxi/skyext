@@ -96,6 +96,8 @@ mongo_config = {
                 indexes = {
                     -- pending 消息按 seq 升序分页读取，seq 必须在索引末尾
                     { "target_type", "target_id", "status", "seq", name = "pending_seq", background = true },
+                    -- 独立恢复扫描按实体类型与目标 ID 查找 pending 消息
+                    { "target_type", "status", "target_id", name = "pending_targets", background = true },
                     { "msg_id", name = "msg_id", unique = true, background = true },
                     { "operation_key", name = "operation_key", unique = true, sparse = true, background = true },
                     {

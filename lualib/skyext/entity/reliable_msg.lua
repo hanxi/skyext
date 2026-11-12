@@ -7,6 +7,7 @@
   2. 处理函数执行成功、实体状态确认写入后才 ack（`mark_delivered`）；handler 抛错、
      节点宕机或 ack 写库失败时消息保持 pending，已加载实体也会周期性重试。
   3. 即时投递只唤醒从 Mongo 读取 pending 的同一个按实体串行化的入口。
+  4. 每个持久化类型的恢复服务独立扫描 pending 目标，不依赖实体已加载或生产者存活。
 
 因此同一条消息可能被投递多次（即时投递与加载重投并发、ack 写库失败后重投等），
 **业务 handler 必须幂等**；可用 `msg_id`（全局唯一）作为业务侧去重键。
@@ -29,6 +30,7 @@
   entity_msg: { target_type, target_id, status, seq }（支撑 pending 排序分页）
   entity_msg: { msg_id } unique（ack 与业务去重）
   entity_msg: { status, dead_time }（死信队列列表）
+  entity_msg: { target_type, status, target_id }（丢失唤醒后的恢复扫描）
 ]]
 
 local mongo_conn = require "skyext.mongo_conn"
@@ -276,6 +278,29 @@ function M.load_pending(target_type, target_id, opts)
     return result
 end
 
+-- 恢复丢失唤醒的目标。按 target_id 分页，同一实体即使占满一页也只需唤醒一次，
+-- 后续消息由实体投递器继续分批读取；扫描不依赖实体已加载或发送方仍有 outbox。
+function M.pending_targets(target_type, after_id)
+    local query = { target_type = target_type, status = M.STATUS_PENDING }
+    if after_id then
+        query.target_id = { ["$gt"] = after_id }
+    end
+    local rows = msg_coll():find_many(query, {
+        projection = { target_id = 1 },
+        sort = { target_id = 1 },
+        limit = M.DEFAULT_PAGE_SIZE,
+    })
+    local targets = {}
+    local previous
+    for _, row in ipairs(rows) do
+        if row.target_id ~= previous then
+            targets[#targets + 1] = row.target_id
+            previous = row.target_id
+        end
+    end
+    return targets, #rows == M.DEFAULT_PAGE_SIZE and previous or nil
+end
+
 -- 从 findAndModify 的回包里取出文档。
 -- Skynet Mongo 驱动把 BSON null 解码成单字节字符串 "\0"，查询没命中时拿到的就是它。
 -- 返回 nil + "not_matched" 表示查询条件没命中（状态已经被别人改掉），
@@ -469,6 +494,12 @@ function M.ensure_indexes()
         { status = 1 },
         { dead_time = 1 },
         name = "dead_time",
+    })
+    coll:create_index({
+        { target_type = 1 },
+        { status = 1 },
+        { target_id = 1 },
+        name = "pending_targets",
     })
 end
 

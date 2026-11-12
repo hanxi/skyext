@@ -33,6 +33,8 @@ entity_types = {
 
 MongoDB 类型配置 `db_name`、`db_coll`、`id_field`，并在游戏 schema 和 MongoDB 配置中声明集合。内存类型无需这些配置；如果设置了 `id_field`，框架将 ID 写入这个字段，否则写入 `data.id`。实体 ID 使用集群内唯一的整数，新建临时实体应分配新 ID。
 
+承载 MongoDB 实体的节点还须在 `mongo_config` 中配置框架使用的 `entity` 数据库，见 `example/etc/nodes/common.app.lua`。框架为每个持久化类型启动 `entity_delivery_worker`，建好消息索引后才发布该类型；恢复服务定期扫描 pending 消息，即使目标实体没有加载、生产者的即时唤醒丢失也会重试。普通可靠消息不要求 `operations_field`；需要持久收据和发件箱时再配置[可靠操作](operations.md)。内存类型不启动这些存储服务。
+
 `resident = true` 取消闲置卸载；`scope`、`preload` 可用于常驻实体。需要自动创建的内存单例须显式配置 `auto_create = true`。临时房间、战斗等建议保持默认的显式创建，避免迟到请求创建空状态。
 
 ## 业务接口

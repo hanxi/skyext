@@ -15,7 +15,7 @@
 }
 ```
 
-类型配置指定 `storage = "mongo"`、`operations_field = "operations"`。发送方和接收方都需要这个字段。MongoDB 必须配置通用 `entity` 数据库；框架使用 `entity_msg`、`entity_msg_seq`、`entity_operation_receipt` 集合。`entity_operations_worker` 启动时创建收据与可靠消息索引。游戏实体集合需要 ID 唯一索引，建议另加 `operations.pending_count` 索引用于恢复扫描。
+类型配置指定 `storage = "mongo"`、`operations_field = "operations"`。发送方和接收方都需要这个字段。MongoDB 必须配置通用 `entity` 数据库；框架使用 `entity_msg`、`entity_msg_seq`、`entity_operation_receipt` 集合。每个持久化实体类型启动 `entity_delivery_worker`，创建可靠消息索引；配置了 `operations_field` 时还创建收据索引并恢复发件箱。游戏实体集合需要 ID 唯一索引，建议另加 `operations.pending_count` 索引用于恢复扫描。
 
 ## 计算、提交与效果
 
@@ -46,7 +46,9 @@ M.operations = {
 
 ## 恢复与边界
 
-每个已加载实体每 5 秒尝试派发；每个承载该类型的节点也每 5 秒按 ID 分页扫描未清空的发件箱，激活持有者恢复。发送方在提交后退出、队列写入响应丢失、接收方提交后未 ack 等情况都会重试，稳定效果键与接收收据防止重复执行。暂时的存储失败不计入业务毒消息次数；处理器错误仍受死信策略管理。
+每个已加载实体每 5 秒尝试派发；每个承载该类型的节点也每 5 秒按 ID 分页扫描未清空的发件箱，激活持有者恢复。恢复服务另外按目标 ID 分页扫描可靠消息队列中的 pending 记录、合并同一目标的唤醒，覆盖队列已经提交但即时唤醒丢失、接收节点崩溃以及实体尚未加载的情况；此扫描也适用于没有 `operations_field` 的普通可靠消息。每轮最多读取 200 条队列记录和 100 条发件箱记录，积压时跨轮推进游标，因此 5 秒是扫描间隔，不是交付时限。队列与发件箱扫描分别处理失败，单个目标暂时不可达不阻止其他目标恢复。停服时先停止恢复，再卸载实体。
+
+发送方在提交后退出、队列写入响应丢失、接收方提交后未 ack 等情况都会重试，稳定效果键与接收收据防止重复执行。暂时的存储失败不计入业务毒消息次数；处理器错误仍受死信策略管理。
 
 MongoDB 写入带 `_write_id` 凭据：数据库已完成更新但响应丢失时，下次保存先确认该凭据，再确认对应 ORM 快照，并保留之后发生的修改。写入仍受版本和 fencing token 约束，失租者不能继续提交。
 
@@ -54,4 +56,4 @@ MongoDB 写入带 `_write_id` 凭据：数据库已完成更新但响应丢失�
 
 输入和效果参数支持整数、浮点数、字符串、布尔值、nil，以及以整数或字符串为键的 table，不支持对象和循环引用。单个值编码前最大 64 KiB，嵌套最多 32 层；操作结果最大 4 KiB；每次最多 64 个效果，每个实体最多保留 256 个未派发效果。收据与发件箱合计按 2 MiB 预算限制，接近预算时先归档已有收据，仍超出则在修改活文档前拒绝；游戏文档其余字段也应控制总大小。操作键最大 1100 字节，生成的效果键最大 1024 字节，超出时在提交前拒绝。效果之间没有跨生产者全局顺序保证；有顺序依赖的业务应使用明确的状态机或版本条件。
 
-示例在 `example/lualib/entity_handler/role.lua`。真实多节点回归 `foundation.integration.test.lua` 验证发送方提交后退出及另一节点接管；`reliable_msg.integration.test.lua` 验证并发发送同一效果键只生成一条消息。
+示例在 `example/lualib/entity_handler/role.lua`。真实多节点回归 `foundation.integration.test.lua` 验证发送方提交后退出及另一节点接管，并验证目标实体卸载后丢失唤醒的队列消息能自主恢复；检查直接读取 MongoDB，不通过实体 RPC 激活接收者。`reliable_msg.integration.test.lua` 验证并发发送同一效果键只生成一条消息。

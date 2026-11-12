@@ -26,7 +26,7 @@ local g_modules = {}
 -- 两段式启动：skynet.start 只做本地准备，CMD.start 才创建 agent，
 -- 全部创建并注册完成后才算 ready、才向集群发布自己。
 local g_agents = {}
-local g_operations_worker
+local g_delivery_worker
 local g_ready = false
 local g_starting = false
 local g_start_error
@@ -140,14 +140,14 @@ function CMD.start()
     end
     -- 恢复设施必须先就绪；启动失败不能留下可发现的半成品节点。
     local ready, ready_err = xpcall(function()
-        if type_config.operations_field then
-            g_operations_worker = skynet.newservice("entity_operations_worker", type_name)
+        if type_config.storage ~= "memory" then
+            g_delivery_worker = skynet.newservice("entity_delivery_worker", type_name)
         end
         cluster_discovery.register({ "entity:" .. type_name })
     end, debug.traceback)
     if not ready then
-        if g_operations_worker then
-            pcall(skynet.call, g_operations_worker, "lua", "stop")
+        if g_delivery_worker then
+            pcall(skynet.call, g_delivery_worker, "lua", "stop")
         end
         g_starting = false
         g_start_error = ready_err
@@ -194,8 +194,8 @@ end
 -- 返回还没卸掉的实体数，0 表示可以安全退出进程
 function CMD.shutdown(timeout_sec)
     local deadline = skynet.now() + (timeout_sec or 60) * 100
-    if g_operations_worker then
-        skynet.call(g_operations_worker, "lua", "stop")
+    if g_delivery_worker then
+        skynet.call(g_delivery_worker, "lua", "stop")
     end
     if g_ready then
         cluster_discovery.unregister({ "entity:" .. type_name })

@@ -84,7 +84,7 @@ end
 
 -- 唤醒目标实体去读取自己的 pending 消息。
 -- 返回是否成功投出唤醒；失败不代表消息丢了——消息已经落库，
--- 实体下次加载或重试定时器会补上。
+-- 独立队列扫描、实体下次加载或重试定时器会补上。
 function M.poke_reliable(type_name, entity_id)
     local node, service_name = get_target(type_name, entity_id)
     if node == self_node() then
@@ -137,7 +137,7 @@ function M.reliable_send(type_name, entity_id, cmd, args)
     if not M.poke_reliable(type_name, entity_id) then
         local log = require "skyext.log"
         log.warn(
-            "reliable_send immediate delivery failed, will retry on load",
+            "reliable_send immediate delivery failed, recovery scan will retry",
             "type",
             type_name,
             "id",
