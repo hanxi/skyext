@@ -33,10 +33,15 @@ import type { ProtoArgs, SessionState } from "./types.js";
  *  sdk/lua 的 UNCOUNTED_RESPONSE 一致 */
 const UNCOUNTED_RESPONSE = new Set(["login.login", "login.resume", "login.ping"]);
 
+interface Reply {
+    body: ProtoArgs | null;
+    received: number;
+}
+
 interface Pending {
     name: string;
     param?: ProtoArgs;
-    resolve: (value: ProtoArgs | null) => void;
+    resolve: (value: Reply | null) => void;
 }
 
 /** login.login 的请求体。token 可能过期，所以 SessionOptions.loginParam 是函数；
@@ -136,23 +141,28 @@ export class SessionClient {
      * 超时返回 null 但 pending 条目**保留**：迟到的回包要靠它分辨算不算计数
      */
     async request<T = ProtoArgs>(name: string, param?: ProtoArgs, timeoutMs?: number): Promise<T | null> {
+        const reply = await this.requestReply(name, param, timeoutMs);
+        return (reply?.body ?? null) as unknown as T | null;
+    }
+
+    private async requestReply(name: string, param?: ProtoArgs, timeoutMs?: number): Promise<Reply | null> {
         const reqId = ++this.nextReqId;
         let p: Pending;
-        const promise = new Promise<ProtoArgs | null>((resolve) => {
+        const promise = new Promise<Reply | null>((resolve) => {
             p = { name, param, resolve };
         });
         this.pending.set(reqId, p!);
         this.send(reqId, p!);
 
         if (timeoutMs === undefined) {
-            return (await promise) as unknown as T | null;
+            return promise;
         }
         let timer: ReturnType<typeof setTimeout>;
         const timeout = new Promise<null>((resolve) => {
             timer = setTimeout(() => resolve(null), timeoutMs);
         });
         try {
-            return (await Promise.race([promise, timeout])) as unknown as T | null;
+            return await Promise.race([promise, timeout]);
         } finally {
             clearTimeout(timer!);
         }
@@ -250,7 +260,7 @@ export class SessionClient {
         if (!UNCOUNTED_RESPONSE.has(p.name)) {
             this._recv += 1;
         }
-        p.resolve(r.args ?? null);
+        p.resolve({ body: r.args ?? null, received: this._recv });
     }
 
     /** 连接断了（onClosed 或主动丢弃）。只处理当前这条，迟到的断开通知不能
@@ -323,16 +333,16 @@ export class SessionClient {
         if (!param) {
             return false;
         }
+        this._recv = 0;
+        this.failPending();
         const resp = await this.request<HandshakeResp>("login.login", param, this.handshakeTimeoutMs);
         if (!resp || resp.code !== ErrCode.OK) {
             return false;
         }
-        // 全新的会话：计数清零，旧的在途请求在服务端已经不存在了
+        // 完整登录前已清理旧请求，保留握手期间到达的推送与新请求。
         this._rid = resp.rid ?? null;
         this._nonce = resp.nonce ?? null;
-        this._recv = 0;
         this._online = true;
-        this.failPending();
         this.notifyState("online");
         return true;
     }
@@ -414,16 +424,17 @@ export class SessionClient {
                 continue;
             }
             const conn = this.conn;
-            const resp = await this.request<HandshakeResp>(
+            const reply = await this.requestReply(
                 "login.ping",
                 { recv: this._recv },
                 this.pingIntervalMs,
             );
-            if (resp) {
+            const resp = reply?.body as HandshakeResp | null | undefined;
+            if (resp && reply) {
                 misses = 0;
                 // 隐式计数唯一的对账点。对不上说明两端已经错位，继续跑下去只会把
                 // 错位的数据当正常数据用，不如立刻断开重来
-                if (resp.sent !== this._recv) {
+                if (resp.sent !== reply.received) {
                     this._nonce = null; // 计数错位后重放对不上，续接没有意义
                     this.drop(conn);
                 }

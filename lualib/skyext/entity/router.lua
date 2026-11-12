@@ -2,6 +2,7 @@ local skynet = require "skynet"
 local cluster = require "skynet.cluster"
 local config = require "skyext.config"
 local types = require "skyext.entity.types"
+local errcode = require "skyext.errcode"
 
 local M = {}
 
@@ -19,6 +20,13 @@ local function get_target(type_name, entity_id)
     local idx = types.calc_agent_index(type_name, entity_id)
     local service_name = types.format_agent_service_name(type_name, idx)
     return node, service_name
+end
+
+local function get_owner(type_name, entity_id)
+    types.get(type_name)
+    local node, err = require("skyext.distributed_lock").owner(types.lock_key(type_name, entity_id))
+    assert(not err, err)
+    return node, types.format_agent_service_name(type_name, types.calc_agent_index(type_name, entity_id))
 end
 
 -- 返回 true, handler 的返回值...，或 false, reason（实体不可用，handler 没有执行）。
@@ -39,6 +47,39 @@ function M.send(type_name, entity_id, cmd, ...)
     else
         cluster.send(node, service_name, "entity_send", entity_id, cmd, ...)
     end
+end
+
+-- 显式创建临时内存实体，返回 true 或 false, reason。实体数据不跨服务返回。
+function M.create(type_name, entity_id, initial)
+    local node, service_name = get_target(type_name, entity_id)
+    if node == self_node() then
+        return skynet.call(service_name, "lua", "create_entity", entity_id, initial)
+    end
+    return cluster.call(node, service_name, "create_entity", entity_id, initial)
+end
+
+-- 卸载实体。内存实体的状态随之销毁；持久化实体落库后仍可重新加载。
+function M.unload(type_name, entity_id)
+    local node, service_name = get_owner(type_name, entity_id)
+    if not node then
+        return true
+    end
+    if node == self_node() then
+        return skynet.call(service_name, "lua", "unload_entity", entity_id)
+    end
+    return cluster.call(node, service_name, "unload_entity", entity_id)
+end
+
+-- 只调用当前持有者上已经加载的实体，不触发创建、读库或所有权交接。
+function M.call_loaded(type_name, entity_id, cmd, ...)
+    local node, service_name = get_owner(type_name, entity_id)
+    if not node then
+        return false, "entity not loaded"
+    end
+    if node == self_node() then
+        return skynet.call(service_name, "lua", "entity_call_loaded", entity_id, cmd, ...)
+    end
+    return cluster.call(node, service_name, "entity_call_loaded", entity_id, cmd, ...)
 end
 
 -- 唤醒目标实体去读取自己的 pending 消息。
@@ -65,10 +106,13 @@ end
 
 -- 断线后把一条新连接接回原来的会话。**只作用于已经在内存里的实体**：续接不验 token、
 -- 不查库，要是它能触发实体加载，拿一串 rid 就能让集群把任意玩家的实体从库里捞起来、
--- 抢锁、甚至触发 handoff，是现成的放大攻击面。
+-- 抢锁的入口。
 -- 返回错误码、轮换后的新凭据、服务端已发出的包数
 function M.resume_session(type_name, entity_id, gate_node, gate_service, fd, nonce, recv)
-    local node, service_name = get_target(type_name, entity_id)
+    local node, service_name = get_owner(type_name, entity_id)
+    if not node then
+        return errcode.ENTITY_NOT_FOUND
+    end
     if node == self_node() then
         return skynet.call(service_name, "lua", "resume_session", entity_id, gate_node, gate_service, fd, nonce, recv)
     end
@@ -86,6 +130,7 @@ function M.scoped_send(type_name, value, cmd, ...)
 end
 
 function M.reliable_send(type_name, entity_id, cmd, args)
+    assert(types.get(type_name).storage ~= "memory", "reliable delivery requires persistent storage")
     local reliable_msg = require "skyext.entity.reliable_msg"
     local msg_id = reliable_msg.save(type_name, entity_id, cmd, args)
 
@@ -104,6 +149,21 @@ function M.reliable_send(type_name, entity_id, cmd, args)
         )
     end
     return msg_id
+end
+
+function M.reliable_send_once(key, type_name, entity_id, cmd, args)
+    assert(types.get(type_name).operations_field, "target must configure operations_field")
+    local msg_id = require("skyext.entity.reliable_msg").save_once(key, type_name, entity_id, cmd, args)
+    M.poke_reliable(type_name, entity_id)
+    return msg_id
+end
+
+function M.recover_operations(type_name, entity_id)
+    local node, service_name = get_target(type_name, entity_id)
+    if node == self_node() then
+        return skynet.send(service_name, "lua", "flush_operations", entity_id)
+    end
+    return cluster.send(node, service_name, "flush_operations", entity_id)
 end
 
 return M

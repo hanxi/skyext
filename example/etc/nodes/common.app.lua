@@ -69,6 +69,7 @@ mongo_config = {
         collections = {
             role = {
                 indexes = {
+                    { "operations.pending_count", background = true },
                     { "rid", unique = true, background = true },
                     { "account", "server", background = true },
                 },
@@ -94,8 +95,9 @@ mongo_config = {
             entity_msg = {
                 indexes = {
                     -- pending 消息按 seq 升序分页读取，seq 必须在索引末尾
-                    { "target_type", "target_id", "status", "seq", background = true },
-                    { "msg_id", unique = true, background = true },
+                    { "target_type", "target_id", "status", "seq", name = "pending_seq", background = true },
+                    { "msg_id", name = "msg_id", unique = true, background = true },
+                    { "operation_key", name = "operation_key", unique = true, sparse = true, background = true },
                     {
                         "create_time",
                         expireAfterSeconds = 604800,
@@ -103,7 +105,7 @@ mongo_config = {
                         background = true,
                     },
                     -- 死信队列按入列时间列出，status 放前缀上，不依赖 target 过滤
-                    { "status", "dead_time", background = true },
+                    { "status", "dead_time", name = "dead_time", background = true },
                 },
             },
         },
@@ -119,6 +121,8 @@ reliable_msg_max_attempts = 5
 -- Entity 系统配置
 entity_types = {
     role = {
+        handler = "entity_handler.role",
+        operations_field = "operations",
         db_name = "role",
         db_coll = "role",
         id_field = "rid",
@@ -136,6 +140,7 @@ entity_types = {
     },
     -- 排行榜：每个 game 一份的全局单例，做成常驻实体
     rank = {
+        handler = "entity_handler.rank",
         db_name = "entity",
         db_coll = "rank",
         id_field = "rank_id",
@@ -298,3 +303,7 @@ http_request_body_size = 1024 * 1024 -- 请求 body 字节上限，超过返回 
 -- 端口按节点配（见各 *.app.lua 的 metrics_http_port），同机跑多个节点才不会撞。
 metrics_http_host = "127.0.0.1"
 metrics_scrape_timeout = 300 -- 单次抓取等各服务回包的时限（1/100 秒），卡住的服务不拖垮整次抓取
+
+-- 登录流程由框架维护，鉴权和角色归属由游戏提供。
+login_handler = "game.login"
+login_entity_type = "role"

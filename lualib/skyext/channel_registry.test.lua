@@ -1,0 +1,23 @@
+local t = require "skytest"
+local registry = require "skyext.channel_registry"
+
+t.describe("channel membership", function()
+    t.it("ignores delayed removal of an old incarnation", function()
+        local r = registry.new()
+        r:subscribe("team:1", "member", 10, 100)
+        r:subscribe("team:1", "member", 10, 101)
+        r:unsubscribe("team:1", "member", 10, 100)
+        t.expect(r:members("team:1").member[10]).to.equal(101)
+        r:unsubscribe("team:1", "member", 10, 101)
+        t.expect(r.channels).to.equal({})
+    end)
+    t.it("keeps channels, types and members separate", function()
+        local r = registry.new()
+        r:subscribe("world", "member", 1, 10)
+        r:subscribe("world", "observer", 1, 20)
+        r:subscribe("team", "member", 1, 10)
+        r:unsubscribe("world", "member", 1, 10)
+        t.expect(r:members("world")).to.equal({ observer = { [1] = 20 } })
+        t.expect(r:members("team")).to.equal({ member = { [1] = 10 } })
+    end)
+end)

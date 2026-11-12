@@ -1,0 +1,375 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using Skyext.Client;
+
+internal static class Program
+{
+    private static void Check(bool ok, string message)
+    {
+        if (!ok)
+        {
+            throw new Exception(message);
+        }
+    }
+    private static byte[] Hex(string name)
+    {
+        string text = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures", name)).Trim();
+        return Enumerable.Range(0, text.Length / 2).Select(i => Convert.ToByte(text.Substring(i * 2, 2), 16)).ToArray();
+    }
+    private static async Task Until(Func<bool> predicate)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while (!predicate())
+        {
+            await Task.Delay(5, timeout.Token);
+        }
+    }
+    private static async Task Test(string name, Func<Task> test)
+    {
+        await test().WaitAsync(TimeSpan.FromSeconds(10));
+        Console.WriteLine("PASS " + name);
+    }
+
+    public static async Task<int> Main(string[] args)
+    {
+        try
+        {
+            if (args.Length > 0 && args[0] == "--e2e")
+            {
+                await E2e(args[1], args.Length > 2 && args[2] == "ws");
+                return 0;
+            }
+            await Test("Lua wire vectors: int64, binary, Unicode, arrays, maps, fixed decimals", () =>
+            {
+                var codec = new SprotoCodec(Hex("schema.hex"), "package");
+                var payload = new Dictionary<string, object>
+                {
+                    ["id"] = long.MaxValue,
+                    ["text"] = "你好 🌍",
+                    ["raw"] = new byte[] { 0, 128, 255 },
+                    ["enabled"] = true,
+                    ["integers"] = new object[] { long.MinValue, -1L, 0L, long.MaxValue },
+                    ["names"] = new[] { "", "hello", "测试" },
+                    ["nested"] = new Dictionary<string, object> { ["id"] = -2147483649L, ["name"] = "nested" },
+                    ["children"] = new Dictionary<object, object> { [7L] = new Dictionary<string, object> { ["id"] = 7L, ["name"] = "seven" } },
+                    ["doubles"] = new[] { -1.25, 0.0, 1.5 },
+                    ["flags"] = new[] { true, false, true },
+                    ["fixed"] = -12.34,
+                };
+                var encoded = codec.EncodeRequest("echo", payload, 9007199254740993L);
+                Check(encoded.SequenceEqual(Hex("request.hex")), "request must match Lua bytes: " + BitConverter.ToString(SprotoCodec.Unpack(encoded)) + " expected " + BitConverter.ToString(SprotoCodec.Unpack(Hex("request.hex"))));
+                var response = codec.Decode(Hex("response.hex"));
+                Check(response.Session == 9007199254740993L && response.Body.Integer("id") == long.MaxValue, "int64 precision");
+                Check(response.Body.Bytes("raw").SequenceEqual(new byte[] { 0, 128, 255 }), "binary transparency");
+                Check((string)response.Body["text"] == "你好 🌍", "UTF-8");
+                Check(((List<object>)response.Body["integers"]).Cast<long>().SequenceEqual(new[] { long.MinValue, -1L, 0L, long.MaxValue }), "signed integer array");
+                Check((double)response.Body["fixed"] == -12.34, "fixed decimal");
+                Check(codec.Decode(Hex("response.hex")).Body == null, "duplicate response header remains readable");
+                Check(codec.Decode(Hex("push.hex")).Name == "notice", "server notification");
+                return Task.CompletedTask;
+            });
+            await Test("packing: runs, padding and malformed packets", () =>
+            {
+                var bytes = Enumerable.Range(0, 5000).Select(i => (byte)(i % 251)).ToArray();
+                var unpacked = SprotoCodec.Unpack(SprotoCodec.Pack(bytes));
+                Check(unpacked.Take(bytes.Length).SequenceEqual(bytes), "packing round trip");
+                try
+                {
+                    SprotoCodec.Unpack(new byte[] { 255, 1, 0 });
+                    throw new Exception("accepted truncation");
+                }
+                catch (InvalidDataException) { }
+                return Task.CompletedTask;
+            });
+            await Test("JSON keeps int64 and rejects malformed values", () =>
+            {
+                var data = (Dictionary<string, object>)Json.Parse("{\"rid\":9223372036854775807,\"text\":\"你好\\u0000\",\"ok\":true}");
+                Check(data.Integer("rid") == long.MaxValue, "JSON precision");
+                Check(((Dictionary<string, object>)Json.Parse(Json.Stringify(data))).Text("text") == "你好\0", "JSON round trip");
+                foreach (var invalid in new[] { "01", "1.", "[true,]", "{\"x\":1,}", "9223372036854775808" })
+                {
+                    try
+                    {
+                        Json.Parse(invalid);
+                        throw new Exception("accepted malformed JSON: " + invalid);
+                    }
+                    catch (InvalidDataException) { }
+                }
+
+                return Task.CompletedTask;
+            });
+            await Test("resumption resends the original request id", async () =>
+            {
+                var server = new Server { HoldBusiness = true };
+                using var client = server.Client();
+                Check(await client.StartAsync(), "login");
+                var request = client.RequestAsync("echo");
+                await Until(() => server.Business.Count == 1);
+                server.HoldBusiness = false;
+                client.Reconnect();
+                Check((await request).Integer("ok") == 1, "pending request survived");
+                Check(server.Business.Count >= 2 && server.Business.First() == server.Business.Last(), "original id reused");
+                Check(server.Logins == 1 && server.Resumes == 1, "resume must not refresh token");
+                await client.CloseAsync();
+            });
+            await Test("duplicate responses and undecodable packets count", async () =>
+            {
+                var server = new Server();
+                using var client = server.Client();
+                await client.StartAsync();
+                await client.RequestAsync("echo");
+                long id = server.Business.Last();
+                server.Current.Reply(id, new Dictionary<string, object> { ["ok"] = 1L });
+                server.Current.Raw(new byte[] { 255 });
+                await Until(() => client.Received == 3);
+                await client.CloseAsync();
+            });
+            await Test("push before login response remains counted", async () =>
+            {
+                var server = new Server { PushBeforeLogin = true };
+                using var client = server.Client();
+                Check(await client.StartAsync(), "login");
+                Check(client.Received == 1, "early push counter");
+                await client.CloseAsync();
+            });
+            foreach (bool replayFirst in new[] { true, false })
+            {
+                await Test("replay order relative to resume response: " + replayFirst, async () =>
+                {
+                    var server = new Server { Replay = true, ReplayFirst = replayFirst };
+                    using var client = server.Client();
+                    await client.StartAsync();
+                    client.Reconnect();
+                    await Until(() => server.Resumes == 1 && client.Online);
+                    Check(client.Received == 1, "replay counted once");
+                    await client.CloseAsync();
+                });
+            }
+
+            await Test("failed resume fails pending requests and performs full login", async () =>
+            {
+                var server = new Server { HoldBusiness = true, RejectResume = true };
+                using var client = server.Client();
+                await client.StartAsync();
+                var pending = client.RequestAsync("echo");
+                await Until(() => server.Business.Count == 1);
+                client.Reconnect();
+                Check(await pending == null, "pending fails after full login");
+                await Until(() => server.Logins == 2 && client.Online);
+                await client.CloseAsync();
+            });
+            await Test("heartbeat detects a blackholed connection", async () =>
+            {
+                var server = new Server { IgnorePing = true };
+                using var client = server.Client(fastHeartbeat: true);
+                await client.StartAsync();
+                await Until(() => server.Resumes >= 1);
+                await client.CloseAsync();
+            });
+            await Test("counter mismatch invalidates nonce", async () =>
+            {
+                var server = new Server { BadPingCount = true };
+                using var client = server.Client(fastHeartbeat: true);
+                await client.StartAsync();
+                await Until(() => server.Logins >= 2);
+                Check(server.Resumes == 0, "mismatch must force full login");
+                await client.CloseAsync();
+            });
+            await Test("pending capacity and cancellation are bounded", async () =>
+            {
+                var server = new Server { HoldBusiness = true };
+                using var client = server.Client(limit: 1);
+                await client.StartAsync();
+                using var cancellation = new CancellationTokenSource();
+                var first = client.RequestAsync("echo", cancellation: cancellation.Token);
+                await Until(() => server.Business.Count == 1);
+                try
+                {
+                    await client.RequestAsync("echo");
+                    throw new Exception("accepted capacity overflow");
+                }
+                catch (InvalidOperationException) { }
+                cancellation.Cancel();
+                Check(await first == null, "cancelled pending completes");
+                await client.CloseAsync();
+            });
+            Console.WriteLine("All C# SDK checks passed");
+            return 0;
+        }
+        catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
+    }
+
+    private sealed class Codec : IProtocolCodec
+    {
+        private long packetId;
+        public readonly ConcurrentDictionary<long, (string Name, IDictionary<string, object> Body)> Requests = new ConcurrentDictionary<long, (string, IDictionary<string, object>)>();
+        private readonly ConcurrentDictionary<long, Packet> replies = new ConcurrentDictionary<long, Packet>();
+        public string Checksum => "test";
+        public byte[] EncodeRequest(string name, IDictionary<string, object> body, long session)
+        {
+            Requests[session] = (name, body);
+            return BitConverter.GetBytes(session);
+        }
+        public Packet Decode(byte[] bytes)
+        {
+            if (bytes.Length != 8)
+            {
+                throw new InvalidDataException();
+            }
+
+            return replies[BitConverter.ToInt64(bytes)];
+        }
+        public void ForgetResponse(long session)
+        {
+        }
+        public byte[] Response(long id, Dictionary<string, object> body, bool push = false)
+        {
+            long n = Interlocked.Increment(ref packetId);
+            // Public packet construction is useful to platform codec adapters too.
+            replies[n] = new Packet { Session = id, Body = body, IsRequest = push, Name = push ? "notice" : null };
+            return BitConverter.GetBytes(n);
+        }
+    }
+    private sealed class Server : ITransport
+    {
+        public readonly Codec Codec = new Codec();
+        public readonly ConcurrentQueue<long> Business = new ConcurrentQueue<long>();
+        public Connection Current;
+        public int Logins, Resumes;
+        public volatile bool HoldBusiness, PushBeforeLogin, Replay, ReplayFirst, RejectResume, IgnorePing, BadPingCount;
+        private long sent;
+        public SessionClient Client(bool fastHeartbeat = false, int limit = 256) => new SessionClient(new SessionOptions
+        {
+            Codec = Codec,
+            Transport = this,
+            MaxPendingRequests = limit,
+            ResolveEndpoints = _ => Task.FromResult<IReadOnlyList<Uri>>(new[] { new Uri("tcp://test:1") }),
+            LoginParameters = _ => Task.FromResult(new Dictionary<string, object> { ["rid"] = 1L }),
+            HandshakeTimeout = TimeSpan.FromMilliseconds(100),
+            ReconnectDelay = TimeSpan.FromMilliseconds(10),
+            PingInterval = TimeSpan.FromMilliseconds(fastHeartbeat ? 50 : 10000),
+        });
+        public Task<ITransportConnection> ConnectAsync(Uri endpoint, CancellationToken cancellation)
+        {
+            Current = new Connection(this);
+            return Task.FromResult<ITransportConnection>(Current);
+        }
+        public void Send(Connection connection, long id)
+        {
+            var request = Codec.Requests[id];
+            if (request.Name == "login.login")
+            {
+                Interlocked.Increment(ref Logins);
+                Interlocked.Exchange(ref sent, 0);
+                if (PushBeforeLogin)
+                {
+                    Push(connection);
+                }
+
+                connection.Reply(id, new Dictionary<string, object> { ["code"] = 0L, ["rid"] = 1L, ["nonce"] = new byte[16] });
+            }
+            else if (request.Name == "login.resume")
+            {
+                Interlocked.Increment(ref Resumes);
+                if (Replay && ReplayFirst)
+                {
+                    Push(connection);
+                }
+
+                connection.Reply(id, new Dictionary<string, object> { ["code"] = RejectResume ? 1L : 0L, ["nonce"] = new byte[16], ["sent"] = Interlocked.Read(ref sent) });
+                if (Replay && !ReplayFirst)
+                {
+                    Push(connection);
+                }
+            }
+            else if (request.Name == "login.ping")
+            {
+                if (!IgnorePing)
+                {
+                    connection.Reply(id, new Dictionary<string, object> { ["sent"] = BadPingCount ? 1000L : Interlocked.Read(ref sent) });
+                }
+            }
+            else
+            {
+                Business.Enqueue(id);
+                if (!HoldBusiness)
+                {
+                    Interlocked.Increment(ref sent);
+                    connection.Reply(id, new Dictionary<string, object> { ["ok"] = 1L });
+                }
+            }
+        }
+        private void Push(Connection connection)
+        {
+            Interlocked.Increment(ref sent);
+            connection.Raw(Codec.Response(0, new Dictionary<string, object>(), true));
+        }
+    }
+    private sealed class Connection : ITransportConnection
+    {
+        private readonly Server server;
+        private readonly ConcurrentQueue<byte[]> queue = new ConcurrentQueue<byte[]>();
+        private readonly SemaphoreSlim ready = new SemaphoreSlim(0);
+        private bool closed;
+        public Connection(Server server)
+        {
+            this.server = server;
+        }
+        public void Reply(long id, Dictionary<string, object> body) => Raw(server.Codec.Response(id, body));
+        public void Raw(byte[] bytes)
+        {
+            queue.Enqueue(bytes);
+            ready.Release();
+        }
+        public Task SendAsync(byte[] bytes, CancellationToken cancellation)
+        {
+            server.Send(this, BitConverter.ToInt64(bytes));
+            return Task.CompletedTask;
+        }
+        public async Task<byte[]> ReceiveAsync(CancellationToken cancellation)
+        {
+            await ready.WaitAsync(cancellation);
+            if (closed)
+            {
+                throw new EndOfStreamException();
+            }
+
+            queue.TryDequeue(out var bytes);
+            return bytes;
+        }
+        public void Dispose()
+        {
+            closed = true;
+            ready.Release();
+        }
+    }
+
+    private static async Task E2e(string accountUrl, bool ws)
+    {
+        using var account = new AccountClient(new[] { new Uri(accountUrl) });
+        string token = await account.DevLoginAsync("sdkcs" + DateTime.UtcNow.Ticks);
+        Check(token != null, "dev login");
+        var servers = await account.ServersAsync();
+        string server = servers.First().Text("server");
+        var created = await account.CreateRoleAsync(token, server, "SDK" + (DateTime.UtcNow.Ticks % 100000));
+        var role = (Dictionary<string, object>)created["role"];
+        var spb = File.ReadAllBytes(Environment.GetEnvironmentVariable("SKYEXT_SPB") ?? "example/build/proto/sproto.spb");
+        using var client = new SkyextClient(account, spb, _ => Task.FromResult(token), !ws);
+        Check(await client.EnterGameAsync(role.Integer("rid"), server), "enter game");
+        var info = await client.Session.RequestAsync("role.login_info");
+        Check(info.Integer("code", -1) == 0, "role info");
+        Check(((Dictionary<string, object>)info["info"]).Integer("rid") == role.Integer("rid"), "exact rid");
+        var nonce = client.Session.Nonce;
+        var pending = client.Session.RequestAsync("mail.list");
+        client.Session.Reconnect();
+        Check((await pending).Integer("code", -1) == 0, "inflight request survives reconnect");
+        await Until(() => client.Session.Online && !client.Session.Nonce.SequenceEqual(nonce));
+        await client.Session.CloseAsync();
+        Console.WriteLine("PASS real server E2E: " + (ws ? "WS" : "TCP"));
+    }
+}

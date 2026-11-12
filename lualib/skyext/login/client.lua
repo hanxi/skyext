@@ -2,6 +2,7 @@ local skynet = require "skynet"
 local timer = require "skyext.timer"
 local config = require "skyext.config"
 local log = require "skyext.log"
+local queue = require "skynet.queue"
 
 local M = {}
 
@@ -18,13 +19,15 @@ local g_gates = {}
 function M.new(conf)
     local fd = conf.fd
     assert(not g_clients[fd], fd .. " exists")
+    conf.run = queue()
+    conf.pending = 0
     g_clients[fd] = conf
     g_gates[fd] = conf.gate
     log.info("new client created", "fd", fd, "addr", conf.addr)
     -- 超时仍未完成登录就踢掉，避免半开连接长期占用 gate
     local login_timeout_sec = config.get_number("login_timeout_sec") or 60
-    timer.timeout("login_timeout", login_timeout_sec, function()
-        if not g_clients[fd] then
+    conf.timeout_timer = timer.timeout("login_timeout", login_timeout_sec, function()
+        if g_clients[fd] ~= conf then
             return
         end
         log.error("client login timeout", "fd", fd)
@@ -35,6 +38,11 @@ end
 
 -- 登录成功（会话已移交实体）或连接断开后，停止跟踪该客户端
 function M.unbind(fd)
+    local connection = g_clients[fd]
+    if connection and connection.timeout_timer then
+        connection.timeout_timer:cancel()
+        connection.timeout_timer = nil
+    end
     g_clients[fd] = nil
     log.info("login client unbound", "fd", fd)
 end
@@ -65,6 +73,32 @@ end
 -- sproto_api 把返回值作为 obj 透传给协议 handler
 function M.get_obj(fd)
     return g_clients[fd]
+end
+
+function M.with_request(fd, f)
+    local connection = g_clients[fd]
+    if not connection or connection.pending >= 8 then
+        return false, "login connection unavailable"
+    end
+    connection.pending = connection.pending + 1
+    local result = table.pack(pcall(connection.run, function()
+        if g_clients[fd] ~= connection then
+            return false, "login connection transferred"
+        end
+        return true, f()
+    end))
+    connection.pending = connection.pending - 1
+    if not result[1] then
+        error(result[2], 0)
+    end
+    return table.unpack(result, 2, result.n)
+end
+
+function M.reject_client(fd)
+    local gate = g_gates[fd]
+    if gate then
+        skynet.send(gate, "lua", "kick", fd)
+    end
 end
 
 return M

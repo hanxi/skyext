@@ -5,7 +5,7 @@ local node_shutdown_api = require "skyext.node_shutdown_api"
 
 local M = {}
 
-function M.launcher_node()
+function M.node()
     log.info("launcher_node begin")
     -- metrics 先起：业务服务首次声明指标时就会去找 .metrics，晚一步它们得走重试
     skynet.newservice("metrics")
@@ -26,10 +26,10 @@ end
 
 -- 客户端接入：网关管连接，login 处理还没绑定的会话。
 -- 原生客户端走 gate_tcp，浏览器和小程序走 gate_ws，两个网关共用同一个 login
--- （它持有 realm 订阅和 JWT 状态，复制一份不划算）。
+-- （握手队列、超时及会话移交统一由框架管理）。
 -- role 节点（同进程部署）和独立的 gate 节点都调这个；必须在本节点的实体就绪之后再调，
 -- 端口一打开就会有玩家进来
-function M.launcher_gate()
+function M.gate()
     local host = config.get("gate_host") or "0.0.0.0"
     local maxclient = config.get_number("maxclient") or 1024
     local login = skynet.newservice("login")

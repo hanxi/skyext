@@ -10,7 +10,7 @@ skynet.start(function()
 
     local robot_count = config.get_number("robot_count") or 1
     for i = 1, robot_count do
-        local robotagent = skynet.newservice("robot/robotagent")
+        local robotagent = skynet.newservice("robotagent")
         skynet.call(robotagent, "lua", "start", {
             id = i,
             name = "robot_" .. i,

@@ -99,7 +99,9 @@ end
 
 -- 这个回调拿到的第一个参数是 ws 对象而不是 fd（websocket.lua 的历史遗留）
 function handler.warning(ws, size)
-    log.warn("ws send buffer is piling up", "fd", ws.id, "size", size)
+    require("skyext.gate_limits").warning(ws.id, size, function()
+        websocket.close(ws.id, 1008, "slow client")
+    end)
 end
 
 local function serve(fd, addr, protocol)
@@ -118,6 +120,7 @@ end
 local CMD = {}
 
 function CMD.open(conf)
+    require("skyext.gate_limits").validate()
     g_login = assert(conf.login, "gate_ws needs conf.login")
     g_maxclient = conf.maxclient or 1024
     local protocol = conf.protocol or "ws"

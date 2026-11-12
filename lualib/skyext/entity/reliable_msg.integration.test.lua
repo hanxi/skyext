@@ -85,7 +85,40 @@ t.describe("MongoDB reliable message integration", function()
         end
     end)
 
+    t.it("arbitrates concurrent outbox submissions by a stable operation key", function()
+        h.msg.ensure_indexes()
+        local done, ids, errors = 0, {}, {}
+        for i = 1, 12 do
+            skynet.fork(function()
+                local producer = i % 2 == 0 and h.other_msg or h.msg
+                local ok, id = pcall(producer.save_once, "grant:parallel", "role", 99, "grant", { 10 })
+                if ok then
+                    ids[id] = true
+                else
+                    errors[#errors + 1] = id
+                end
+                done = done + 1
+            end)
+        end
+        while done < 12 do
+            skynet.sleep(1)
+        end
+        t.expect(errors).to.equal({})
+        local count = 0
+        for _ in pairs(ids) do
+            count = count + 1
+        end
+        t.expect(count).to.equal(1)
+        t.expect(#h.msg.load_pending("role", 99)).to.equal(1)
+        t.expect(pcall(h.msg.save_once, "grant:parallel", "role", 99, "grant", { 20 })).to.equal(false)
+        local input = { "\0\128\255", { id = math.maxinteger } }
+        local binary_id = h.msg.save_once("binary", "role", 100, "grant", input)
+        local saved = h.msg.get(binary_id)
+        t.expect(require("skyext.value").decode(saved.payload)).to.equal(input)
+    end)
+
     t.it("orders persisted pages by seq, atomically allocates concurrently and acks idempotently", function()
+        local initial_id = h.next_id
         h.msg.ensure_indexes()
         local indexes = h.db:runCommand("listIndexes", "entity_msg")
         t.expect(indexes.ok).to.equal(1)
@@ -104,7 +137,7 @@ t.describe("MongoDB reliable message integration", function()
         t.expect(#ordered).to.equal(5)
         for i, msg in ipairs(ordered) do
             t.expect(msg.seq).to.equal(i)
-            t.expect(msg.msg_id).to.equal(10000 - i)
+            t.expect(msg.msg_id).to.equal(initial_id - i)
         end
         t.expect(h.msg.mark_delivered(ordered[3].msg_id)).to.equal(true)
         t.expect(h.msg.mark_delivered(ordered[3].msg_id)).to.equal(false)

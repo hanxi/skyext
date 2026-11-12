@@ -1,0 +1,6 @@
+{
+  "name": "Skyext.Client.Unity",
+  "rootNamespace": "Skyext.Client.Unity",
+  "references": ["Skyext.Client"],
+  "autoReferenced": true
+}

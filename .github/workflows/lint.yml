@@ -26,7 +26,7 @@ jobs:
       with:
         luaVersion: "5.4"
 
-    # 裸名 require 和节点目录重名都不会报错，只会悄悄加载到别的文件
+    # 裸名 require 和隐式节点入口可能悄悄加载到别的文件
     - name: Search path check
       run: lua scripts/ci/check_paths.lua .
 

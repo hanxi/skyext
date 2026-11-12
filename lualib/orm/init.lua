@@ -411,6 +411,12 @@ function orm.clone(doc)
     return _clone_doc(doc)
 end
 
+-- 计算事务草稿时使用，保留整数键及普通 Lua 值，不转换为 BSON 键。
+function orm.to_table(doc)
+    assert(getmetatable(doc) == ormdoc_type, "only support orm")
+    return doc_totable(doc)
+end
+
 function orm.is_orm(doc)
     return getmetatable(doc) == ormdoc_type
 end

@@ -11,6 +11,8 @@ skyext 是基于 [skynet](https://github.com/cloudwu/skynet) 的分布式游戏�
 
 | 使用指南 | 内容 |
 | --- | --- |
+| [独立游戏工程](guide/project.md) | 工程目录、CLI 配置、停服与打包 |
+| [实体开发](guide/entity.md) | 持久化 / 内存实体、模块生命周期与路由 |
 | [登录流程](guide/login.md) · [流程图](guide/login_diagram.md) | 客户端、Account 与 Role 的认证和交互 |
 | [客户端接入规范](guide/client_protocol.md) | 传输格式、会话状态机与客户端五条义务，自己写 SDK 时的实现依据 |
 | [客户端 SDK](guide/client_sdk.md) | 官方 Lua / TypeScript SDK 的安装、快速上手、错误码与验收 |
@@ -24,3 +26,5 @@ skyext 是基于 [skynet](https://github.com/cloudwu/skynet) 的分布式游戏�
 仓库另保存[实体系统设计](https://github.com/hanxi/skyext/blob/main/docs/design/entity_system.md)、[skytest 设计](https://github.com/hanxi/skyext/blob/main/docs/design/skytest.md)、[性能采样设计](https://github.com/hanxi/skyext/blob/main/docs/design/profiler.md)、[管理后台规划](https://github.com/hanxi/skyext/blob/main/docs/plan/admin_panel.md)和[架构重构规划](https://github.com/hanxi/skyext/blob/main/docs/plan/architecture_refactor.md)；已落地的规划与设计记录移入[归档](https://github.com/hanxi/skyext/blob/main/docs/archive/README.md)。`design/`、`plan/`、`archive/` **不会部署到在线文档站**；这些链接指向 GitHub 源文件，规划文档不代表功能已实现，归档文档描述的是写作当时的状态。
 
 项目源码、Issue 与许可证见 [GitHub 仓库](https://github.com/hanxi/skyext)。
+
+实体通知与持久交付分别见[玩家频道](guide/channel.md)和[可靠实体操作](guide/operations.md)；原生客户端接入见[C# SDK](../sdk/csharp/README.md)。

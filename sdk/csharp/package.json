@@ -1,0 +1,8 @@
+{
+  "name": "com.skyext.client",
+  "version": "0.1.0",
+  "displayName": "Skyext Client",
+  "description": "sproto, Account HTTP and resumable TCP/WebSocket sessions.",
+  "unity": "2021.3",
+  "license": "MIT"
+}

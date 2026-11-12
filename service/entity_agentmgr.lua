@@ -1,5 +1,5 @@
 local skynet = require "skynet"
-local lfs = require "lfs"
+local entity_modules = require "skyext.entity.modules"
 local cmd_api = require "skyext.cmd_api"
 local types = require "skyext.entity.types"
 local cluster_discovery = require "skyext.cluster_discovery"
@@ -9,43 +9,6 @@ local log = require "skyext.log"
 
 local type_name = ...
 local type_config = types.get(type_name)
-
-local function resolve_modules_dir(modules_path, start_name)
-    local game_root = skynet.getenv("game_root") or "./"
-    local dir = game_root .. "nodes/" .. start_name .. "/" .. modules_path:gsub("%.", "/")
-    local attr = lfs.attributes(dir)
-    if attr and attr.mode == "directory" then
-        return dir
-    end
-    return nil
-end
-
-local function discover_modules(modules_path, start_name)
-    local dir = resolve_modules_dir(modules_path, start_name)
-    if not dir then
-        return {}
-    end
-
-    local result = {}
-    for entry in lfs.dir(dir) do
-        if entry ~= "." and entry ~= ".." then
-            local full = dir .. "/" .. entry
-            if lfs.attributes(full, "mode") == "directory" then
-                local has_init = lfs.attributes(full .. "/init.lua") ~= nil
-                local has_request = lfs.attributes(full .. "/request.lua") ~= nil
-                if has_init or has_request then
-                    -- 把「磁盘上有哪些文件」一并带给 agent：agent 据此精确 require，
-                    -- 文件在却 require 不到时能直接报错，而不是当成「这个模块没有客户端协议」
-                    result[#result + 1] = { name = entry, init = has_init, request = has_request }
-                end
-            end
-        end
-    end
-    table.sort(result, function(a, b)
-        return a.name < b.name
-    end)
-    return result
-end
 
 local function module_names(modules)
     local names = {}
@@ -63,6 +26,7 @@ local g_modules = {}
 -- 两段式启动：skynet.start 只做本地准备，CMD.start 才创建 agent，
 -- 全部创建并注册完成后才算 ready、才向集群发布自己。
 local g_agents = {}
+local g_operations_worker
 local g_ready = false
 local g_starting = false
 local g_start_error
@@ -168,12 +132,28 @@ function CMD.start()
 
     g_agents = agents
     -- 死信队列的运维入口按节点单例，多个实体类型共用一个；起不来不该挡住实体服务
-    local dlq_ok, dlq_err = pcall(skynet.uniqueservice, "entity_dlq")
-    if not dlq_ok then
-        log.error("entity_dlq start failed", "type", type_name, "err", dlq_err)
+    if type_config.storage ~= "memory" then
+        local dlq_ok, dlq_err = pcall(skynet.uniqueservice, "entity_dlq")
+        if not dlq_ok then
+            log.error("entity_dlq start failed", "type", type_name, "err", dlq_err)
+        end
     end
-    -- 全部 agent 创建、注册并 start 完成后，才向集群发布自己
-    cluster_discovery.register({ "entity:" .. type_name })
+    -- 恢复设施必须先就绪；启动失败不能留下可发现的半成品节点。
+    local ready, ready_err = xpcall(function()
+        if type_config.operations_field then
+            g_operations_worker = skynet.newservice("entity_operations_worker", type_name)
+        end
+        cluster_discovery.register({ "entity:" .. type_name })
+    end, debug.traceback)
+    if not ready then
+        if g_operations_worker then
+            pcall(skynet.call, g_operations_worker, "lua", "stop")
+        end
+        g_starting = false
+        g_start_error = ready_err
+        wakeup_waiters()
+        error(ready_err, 0)
+    end
     g_ready = true
     g_starting = false
     wakeup_waiters()
@@ -214,6 +194,9 @@ end
 -- 返回还没卸掉的实体数，0 表示可以安全退出进程
 function CMD.shutdown(timeout_sec)
     local deadline = skynet.now() + (timeout_sec or 60) * 100
+    if g_operations_worker then
+        skynet.call(g_operations_worker, "lua", "stop")
+    end
     if g_ready then
         cluster_discovery.unregister({ "entity:" .. type_name })
         g_ready = false
@@ -251,7 +234,7 @@ skynet.start(function()
     skynet.register(".entity_agentmgr:" .. type_name)
     g_modules_path = type_config.modules_path
     if g_modules_path then
-        g_modules = discover_modules(g_modules_path, skynet.getenv("start"))
+        g_modules = entity_modules.discover(g_modules_path, type_config.module_order)
         log.info("discovered modules", "type", type_name, "modules", module_names(g_modules))
     end
 

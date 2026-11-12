@@ -5,8 +5,8 @@
 local sproto_api = require "skyext.sproto_api"
 local cmd_api = require "skyext.cmd_api"
 local skynet = require "skynet"
-local client = require "client"
-local login_request = require "login_request"
+local client = require "skyext.login.client"
+local login_request = require "skyext.login.requests"
 local log = require "skyext.log"
 
 log.config {

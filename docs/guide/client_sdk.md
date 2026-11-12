@@ -1,15 +1,20 @@
 # 客户端 SDK
 
-skyext 提供两个官方客户端 SDK，都完整实现[客户端接入规范](client_protocol.md)（含五条义务），并共享同一套语义测试基线（`sdk/lua/skyext/client/session.test.lua` 11 个用例、`sdk/ts/src/session.test.ts` 12 个用例，逐条对应；TS 多的那条是「解不开码的下行包也计数」）：
+skyext 提供 Lua、TypeScript 和 C# 三个官方客户端 SDK，遵循同一份[客户端接入规范](client_protocol.md)，并通过会话语义、协议字节及真实服务接入测试验证。
 
 | SDK | 位置 | 运行环境 | 传输 | 典型用途 |
 | --- | --- | --- | --- | --- |
 | Lua | `sdk/lua/`（`skyext.client.*`） | skynet 节点内 | TCP（2 字节长度前缀）/ WS | 机器人、压测、GM 工具、内嵌 Lua 的客户端 |
 | TypeScript | `sdk/ts/`（包名 `skyext-client`） | 浏览器 / 小程序 / bun / node | WS（binary 帧） | H5、微信等小程序、桌面端 |
+| C# | `sdk/csharp/`（`Skyext.Client`） | .NET Standard 2.1 / Unity | TCP / WS | Unity、原生客户端与 .NET 工具 |
 
-两者都是三层结构，可整用也可拆用：**Account HTTP 层**（登录签发、选服、角色、网关发现）→ **会话层**（连接、login/resume/ping、计数、续接）→ **门面**（TS 独有，把前两层串成「拿 token → 进游戏」一条路）。
+SDK 按职责分层，可整用也可拆用：**Account HTTP 层**（登录签发、选服、角色、网关发现）→ **会话层**（连接、login/resume/ping、计数、续接）→ **门面**（TS 与 C# 提供，把前两层串成「拿 token → 进游戏」一条路）。
 
-协议字节、握手时序、五条义务的语义细节都在规范文档里，本篇只讲两个 SDK 怎么用。
+协议字节、握手时序、五条义务的语义细节都在规范文档里，本篇介绍各 SDK 的使用。
+
+## C# SDK
+
+导入、Account 与会话接口、Unity 生命周期和测试方法见 [C# SDK README](../../sdk/csharp/README.md)。核心库与 Unity 组件使用独立程序集；所有 ID 使用 `long`，游戏协议可在业务层包装为强类型接口。内置传输面向原生平台，WebGL 等平台通过 `ITransport` 接入。
 
 ## TypeScript SDK
 

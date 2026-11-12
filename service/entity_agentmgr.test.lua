@@ -1,5 +1,5 @@
 -- entity_agentmgr 的两段式启动测试。
--- 该服务依赖 mongo/etcd，无法直接拉起真实实例，这里用沙箱加载服务源码并注入桩模块，
+-- 这里用沙箱加载服务源码并注入桩模块，真实多节点启动另见 foundation.integration.test.lua，
 -- 用来确定性地验证「CMD.start 才创建 agent / 全部就绪后才发布」的时序约定。
 local lfs = require "lfs"
 local t = require "skytest"
@@ -9,7 +9,7 @@ local SOURCE = fs.join(fs.absolute(os.getenv("SKYTEST_ROOT") or lfs.currentdir()
 
 local MODULES_DIR = "./nodes/role/modules"
 
-local function new_fake_lfs()
+local function new_fake_lfs(modules_dir)
     local tree = {
         [MODULES_DIR] = { mode = "directory", entries = { "bag", "mail", "empty", "notes.txt" } },
         [MODULES_DIR .. "/bag"] = { mode = "directory" },
@@ -19,6 +19,13 @@ local function new_fake_lfs()
         [MODULES_DIR .. "/empty"] = { mode = "directory" },
         [MODULES_DIR .. "/notes.txt"] = { mode = "file" },
     }
+    if modules_dir then
+        local shared = {}
+        for path, value in pairs(tree) do
+            shared[modules_dir .. path:sub(#MODULES_DIR + 1)] = value
+        end
+        tree = shared
+    end
     return {
         attributes = function(path, what)
             local node = tree[path]
@@ -147,7 +154,7 @@ local function new_harness(opts)
 
     local modules = {
         skynet = fake_skynet,
-        lfs = new_fake_lfs(),
+        lfs = new_fake_lfs(opts.modules_dir),
         ["skyext.log"] = fake_log,
         ["skyext.cmd_api"] = {
             dispatch = function(CMD)
@@ -196,11 +203,19 @@ local function new_harness(opts)
     }
 
     local env = setmetatable({
+        package = { path = opts.package_path or "./nodes/role/?.lua;./nodes/role/?/init.lua" },
         require = function(name)
             return assert(modules[name], "unexpected require in entity_agentmgr: " .. name)
         end,
     }, { __index = _G })
 
+    modules["skyext.entity.modules"] = assert(
+        loadfile(
+            fs.join(fs.absolute(os.getenv("SKYTEST_ROOT") or lfs.currentdir()), "lualib/skyext/entity/modules.lua"),
+            "t",
+            env
+        )
+    )()
     local chunk = assert(loadfile(SOURCE, "t", env))
     chunk("role")
     assert(h.boot, "service did not call skynet.start")
@@ -219,6 +234,35 @@ local function index_of(events, name)
 end
 
 t.describe("entity_agentmgr 两段式启动", function()
+    t.it("finds shared modules through the Lua search path and applies explicit order", function()
+        local h = new_harness({
+            modules_dir = "./lualib/game/entities/role/modules",
+            package_path = "./lualib/?.lua;./lualib/?/init.lua",
+            type_config = {
+                modules_path = "game.entities.role.modules",
+                module_order = { "mail", "bag" },
+            },
+        })
+        h.CMD.start()
+        t.expect(h.agent_starts[1].conf.modules).to.equal({
+            { name = "mail", init = false, request = true },
+            { name = "bag", init = true, request = false },
+        })
+    end)
+
+    t.it("rejects missing modules and incomplete or duplicate module order", function()
+        t.expect(function()
+            new_harness({ type_config = { modules_path = "missing" } })
+        end).to
+            .throw("entity modules directory not found")
+        for _, order in ipairs({ { "bag" }, { "bag", "bag" }, { "unknown", "mail" } }) do
+            t.expect(function()
+                new_harness({ type_config = { modules_path = "modules", module_order = order } })
+            end).to
+                .throw()
+        end
+    end)
+
     t.it("skynet.start 阶段不创建任何 agent", function()
         local h = new_harness()
         t.expect(#h.agents).to.equal(0)
@@ -293,6 +337,27 @@ t.describe("entity_agentmgr 两段式启动", function()
         end).to
             .throw("agent boot failed")
         t.expect(#h.agents).to.equal(2)
+    end)
+
+    t.it("does not publish a type when its outbox recovery worker cannot start", function()
+        local h = new_harness({
+            type_config = { agent_count = 1, operations_field = "operations" },
+            on_newservice = function(_, name)
+                if name == "entity_operations_worker" then
+                    error("worker boot failed")
+                end
+            end,
+        })
+        t.expect(function()
+            h.CMD.start()
+        end).to
+            .throw("worker boot failed")
+        t.expect(h.CMD.is_ready()).to.equal(false)
+        t.expect(#h.registered).to.equal(0)
+        t.expect(function()
+            h.CMD.start()
+        end).to
+            .throw("worker boot failed")
     end)
 
     t.it("重复 start 是安全的：已就绪时直接返回，不再创建 agent", function()

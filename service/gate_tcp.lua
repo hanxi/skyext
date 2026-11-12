@@ -47,6 +47,7 @@ end
 local handler = { embed = true }
 
 function handler.open(_, conf)
+    require("skyext.gate_limits").validate()
     g_login = assert(conf.login, "gate_tcp needs conf.login")
     log.info("tcp gate listening", "address", conf.address, "port", conf.port)
 end
@@ -94,7 +95,7 @@ function handler.error(fd, msg)
 end
 
 function handler.warning(fd, size)
-    log.warn("session send buffer is piling up", "fd", fd, "size", size)
+    require("skyext.gate_limits").warning(fd, size, gateserver.closeclient)
 end
 
 local CMD = {}

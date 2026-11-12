@@ -9,13 +9,19 @@
 - etcd 和 MongoDB 服务可用
 - 客户端持有有效的 JWT Token（正式客户端从 SDK/平台登录服务获取；示例机器人从 Account 的 `/dev_login` 获取）
 
+## 框架与游戏的边界
+
+`service/login.lua`、`skyext.login.*` 管理握手、连接串行队列、超时、会话绑定和续接。应用配置必须指定 `login_entity_type`（开启 `client_enabled` 的实体类型）和 `login_handler`（游戏模块完整名称）。游戏模块实现 `authorize(request, connection)`，返回 0 或业务错误码；身份来源、角色归属和准入规则由游戏决定。示例实现为 `example/lualib/game/login.lua`。
+
+续接由框架验证会话凭据，不重复调用游戏鉴权。`skyext.launcher.node()` 启动公共节点设施，`skyext.launcher.gate()` 在实体就绪后开放 TCP/WS 网关。节点配置使用 `start = "node_main"` 和显式 `node_entry`，见[独立游戏工程](project.md)。
+
 ## 登录步骤
 
 1. 客户端获取 JWT Token（正式客户端从 SDK/平台登录服务获得；示例机器人 POST `/dev_login` 获得）
 2. HTTP GET `/servers` 取服务器列表，选一个服建角
 3. HTTP GET `/roles` 取角色列表；没有角色时 POST `/create_role` 创建。接口细节见[Account HTTP 接口](#account-http-接口)
 4. HTTP GET `/gates` 取在线网关列表，挑一台连上。原生 APP 连 `tcp_addr`（裸 TCP，2 字节大端长度前缀），浏览器和小程序连 `ws_url`（WebSocket binary 帧，不加长度头）。**客户端不需要知道角色实体在哪个节点**——网关只管会话，上行包由它转发到实体真正所在的节点
-5. 发送 sproto `login.login`（携带 token、rid、server、proto_checksum）。服务端按 token → 协议 checksum → rid → 区服是否存在 → 角色归属的顺序校验，分别对应 `TOKEN_ERROR`（102）、`PROTO_CHECKSUM`（103）、`ROLE_NOT_EXIST`（100）、`SERVER_NOT_EXIST`（104）。最后一步会查角色文档确认这个 rid **属于 token 里的账号、且在请求的区服**——token 只证明账号，rid 和 server 是客户端自己报的
+5. 发送 sproto `login.login`（携带 token、rid、server、proto_checksum）。框架先校验协议 checksum（`PROTO_CHECKSUM`，12）和 rid 格式（`PARAM_ERROR`，10），再调用游戏鉴权。示例鉴权依次校验 token（`TOKEN_ERROR`，102）、区服（`SERVER_NOT_EXIST`，104）和角色归属（`ROLE_NOT_EXIST`，100）。最后一步会查角色文档确认这个 rid **属于 token 里的账号、且在请求的区服**——token 只证明账号，rid 和 server 是客户端自己报的
 6. 登录服务经 Entity 路由调用 `router.bind_session("role", rid, ...)`：按 HRW 找到实体所在节点，把这条会话绑到角色实体上（实体可能在别的节点，网关会记下 `owner_node`，后续上行包跨节点转发）。**客户端不需要改连节点**
 7. 登录响应里带回一枚 `nonce`（16 字节续接凭据），客户端存下来，断线后用它走 `login.resume` 把会话接回去，见下面的[断线续接](#断线续接)
 8. 登录成功后发送 sproto `role.login_info` 获取角色详细信息
@@ -181,7 +187,7 @@ s:close()
 
 ### login（协议号 100）
 
-定义于 `example/proto/login.sproto`：
+定义于 `proto/login.sproto`：
 
 ```sproto
 # 角色登录

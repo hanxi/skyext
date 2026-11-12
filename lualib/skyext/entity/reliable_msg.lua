@@ -166,6 +166,45 @@ function M.save(target_type, target_id, cmd, args)
     return msg_id, seq
 end
 
+-- 发件箱重试使用稳定业务键；并发插入由 operation_key 的唯一稀疏索引仲裁。
+function M.save_once(key, target_type, target_id, cmd, args)
+    assert(type(key) == "string" and #key > 0 and #key <= 1024, "invalid operation key")
+    assert(args == nil or type(args) == "table", "operation arguments must be a table")
+    local payload = require("skyext.value").encode(args or {})
+    local doc = {
+        operation_key = key,
+        payload = payload,
+        msg_id = id_generator.newid(),
+        seq = M.next_seq(target_type, target_id),
+        target_type = target_type,
+        target_id = target_id,
+        cmd = cmd,
+        status = M.STATUS_PENDING,
+        create_time = time.now(),
+    }
+    local coll = msg_coll()
+    local called, ret = pcall(coll.find_and_modify, coll, {
+        query = { operation_key = key },
+        update = { ["$setOnInsert"] = doc },
+        upsert = true,
+        new = true,
+    })
+    local saved = called and ret and ret.ok == 1 and type(ret.value) == "table" and ret.value
+    if not saved then
+        -- 两个生产者同时 upsert 时，失败的一方读取唯一索引的获胜记录。
+        saved = coll:find_one({ operation_key = key })
+    end
+    assert(saved, "reliable operation persistence failed")
+    assert(
+        saved.target_type == target_type
+            and saved.target_id == target_id
+            and saved.cmd == cmd
+            and saved.payload == payload,
+        "operation key reused with different content"
+    )
+    return saved.msg_id
+end
+
 -- 按 seq 升序分页读取 pending 消息。
 -- 使用 seq > last_seq 的 keyset 分页（而不是 skip），并发 ack/插入时不会漏读或重读。
 -- opts: { page_size = 每批条数, max_count = 最多返回条数, after_seq = 只取大于该 seq 的消息 }
@@ -412,6 +451,7 @@ end
 -- 建索引：幂等，可在服务启动时调用
 function M.ensure_indexes()
     local coll = msg_coll()
+    coll:create_index({ { operation_key = 1 }, name = "operation_key", unique = true, sparse = true })
     coll:create_index({
         { target_type = 1 },
         { target_id = 1 },

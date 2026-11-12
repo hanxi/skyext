@@ -227,6 +227,10 @@ local function harness(handle, stored, defer)
             return true, nil, { n = 0, nModified = 0 }
         end
         apply_update(h.store, update, false)
+        if h.lose_reply then
+            h.lose_reply = false
+            error("acknowledgement lost")
+        end
         return true, nil, { n = 1, nModified = 1 }
     end
 
@@ -350,6 +354,22 @@ t.describe("dbmgr persistence", function()
         h.matched = true
         t.expect(h.db.unload("demo", "role", "rid", 7)).to.equal(true)
         t.expect(h.cancelled).to.equal(true)
+    end)
+
+    t.it("confirms a lost write acknowledgement before saving subsequent mutations", function()
+        local h = harness({ fence = 13, valid = true })
+        h.doc.name = "first"
+        h.lose_reply = true
+        t.expect(h.db.save("demo", "role", "rid", 7)).to.equal(false)
+        t.expect(h.store._version).to.equal(1)
+        t.expect(h.doc._version).to.equal(0)
+        h.doc.name = "second"
+        t.expect(h.db.save("demo", "role", "rid", 7)).to.equal(true)
+        t.expect(h.store.name).to.equal("second")
+        t.expect(h.store._version).to.equal(2)
+        t.expect(h.doc._version).to.equal(2)
+        t.expect(orm.is_dirty(h.doc)).to.equal(false)
+        t.expect(#h.updates).to.equal(2)
     end)
 
     t.it("claims a fencing token and constrains every subsequent write by fence and version", function()

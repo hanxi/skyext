@@ -177,10 +177,7 @@ local function dispatch_request(fd, request_name, request, response_cb, req_id)
         -- f 已执行：a, b, c 就是它的 pack, reason, code
         return a, b, c
     end
-    if ok ~= false then
-        -- 兼容只返回单个回包的旧版连接模块
-        return ok
-    end
+    assert(ok == false, "with_request must return an acceptance boolean")
     -- 被拒绝：a 是原因，b 是连接模块指定的错误码（可选）
     return nil, tostring(a or "request rejected"), b or M.errcode_rejected
 end

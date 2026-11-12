@@ -252,6 +252,10 @@ local function harness(opts)
             return imports[name] or require(name)
         end,
     }, { __index = _G })
+    local storage_source = source:gsub("entitymgr%.lua$", "storage.lua")
+    imports["skyext.entity.storage"] = assert(loadfile(storage_source, "t", env))()
+    imports["skyext.entity.modules"] = assert(loadfile(source:gsub("entitymgr%.lua$", "modules.lua"), "t", env))()
+    imports["skyext.entity.delivery"] = assert(loadfile(source:gsub("entitymgr%.lua$", "delivery.lua"), "t", env))()
     local entitymgr = assert(loadfile(source, "t", env))()
     h.handler = { handlers = {} }
     local modules = opts.modules
@@ -265,7 +269,7 @@ local function harness(opts)
         }
     h.entitymgr = entitymgr
     local type_config = opts.type_config or { db_name = "demo", db_coll = "role", id_field = "rid" }
-    h.mgr = entitymgr.new("role", type_config, h.handler, modules)
+    h.mgr = entitymgr.new("role", type_config, h.handler, modules, opts.module_order)
     function h:run_jobs()
         while #self.jobs > 0 do
             table.remove(self.jobs, 1)()
@@ -298,6 +302,30 @@ local function count_of(events, value)
 end
 
 t.describe("entitymgr lease and delivery", function()
+    t.it("loads modules in configured order and unloads in reverse order", function()
+        local events = {}
+        local modules = {}
+        for _, name in ipairs({ "bag", "mail" }) do
+            modules[name] = {
+                new = function()
+                    events[#events + 1] = "new:" .. name
+                    return {
+                        on_load = function()
+                            events[#events + 1] = "load:" .. name
+                        end,
+                        on_unload = function()
+                            events[#events + 1] = "unload:" .. name
+                        end,
+                    }
+                end,
+            }
+        end
+        local h = harness({ modules = modules, module_order = { "mail", "bag" } })
+        t.expect(h.mgr:ensure_loaded(7)).to.equal(true)
+        t.expect(h.mgr:unload(7)).to.equal(true)
+        t.expect(events).to.equal({ "new:mail", "new:bag", "load:mail", "load:bag", "unload:bag", "unload:mail" })
+    end)
+
     t.it("loads and unloads entities without data modules", function()
         local h = harness({ no_modules = true })
         t.expect(h.mgr:ensure_loaded(7)).to.equal(true)
@@ -308,7 +336,7 @@ t.describe("entitymgr lease and delivery", function()
     t.it("loads under a fenced handle and reports only a genuine remote holder", function()
         local h = harness()
         h.owner = "node-b"
-        local ok, reason, node = h.mgr:try_ensure_loaded(7)
+        local ok, reason, node = h.mgr:ensure_loaded(7)
         t.expect(ok).to.equal(false)
         t.expect(reason).to.equal("lock held")
         t.expect(node).to.equal("node-b")
@@ -479,7 +507,7 @@ t.describe("entitymgr lease and delivery", function()
             { msg_id = 11, seq = 1, cmd = "change", args = { "first" } },
             { msg_id = 12, seq = 2, cmd = "change", args = { "second" } },
         }
-        t.expect(h.mgr:deliver_pending(7)).to.equal(true)
+        t.expect(h.mgr.delivery:pending(7)).to.equal(true)
         t.expect(seen).to.equal({ { name = "first", id = 11 }, { name = "second", id = 12 } })
         t.expect(index_of(h.events, "save")).to.be_lt(index_of(h.events, "ack:11"))
         t.expect(index_of(h.events, "ack:11")).to.be_lt(index_of(h.events, "ack:12"))
@@ -496,7 +524,7 @@ t.describe("entitymgr lease and delivery", function()
         h.handler.handlers.change = function()
             error("handler rejected")
         end
-        local ok, err = h.mgr:deliver_pending(7)
+        local ok, err = h.mgr.delivery:pending(7)
         t.expect(ok).to.equal(false)
         t.expect(err).to.match("handler rejected")
         t.expect(index_of(h.events, "save")).to.be_nil()
@@ -512,7 +540,7 @@ t.describe("entitymgr lease and delivery", function()
         end
         h.pending = { { msg_id = 11, cmd = "change", args = { "new" } } }
         h.save_ok = false
-        local ok, err = h.mgr:deliver_pending(7)
+        local ok, err = h.mgr.delivery:pending(7)
         t.expect(ok).to.equal(false)
         t.expect(err).to.equal("entity persistence failed")
         t.expect(h.pending[1].delivered).to.be_nil()
@@ -530,7 +558,7 @@ t.describe("entitymgr lease and delivery", function()
             entity.data.name = "new"
             h:expire()
         end
-        local ok, err = h.mgr:deliver_pending(7)
+        local ok, err = h.mgr.delivery:pending(7)
         t.expect(ok).to.equal(false)
         t.expect(err).to.match("lease expired")
         t.expect(h.pending[1].delivered).to.be_nil()
@@ -542,7 +570,7 @@ t.describe("entitymgr lease and delivery", function()
     t.it("keeps unknown commands pending instead of acknowledging them", function()
         local h = harness()
         h.pending = { { msg_id = 11, cmd = "missing", args = {} } }
-        local ok, err = h.mgr:deliver_pending(7)
+        local ok, err = h.mgr.delivery:pending(7)
         t.expect(ok).to.equal(false)
         t.expect(err).to.equal("no handler for command missing")
         t.expect(h.pending[1].delivered).to.be_nil()
@@ -569,7 +597,7 @@ t.describe("entitymgr lease and delivery", function()
             error("should not execute")
         end
         h.load_error = "mongo offline"
-        local ok, err = h.mgr:deliver_pending(7)
+        local ok, err = h.mgr.delivery:pending(7)
         t.expect(ok).to.equal(false)
         t.expect(err).to.match("mongo offline")
         t.expect(index_of(h.events, "ack:11")).to.be_nil()
@@ -581,7 +609,7 @@ t.describe("entitymgr lease and delivery", function()
         h.handler.handlers.change = function() end
         h.pending = { { msg_id = 11, cmd = "change", args = {} } }
         h.ack_error = "mongo down"
-        local ok, err = h.mgr:deliver_pending(7)
+        local ok, err = h.mgr.delivery:pending(7)
         t.expect(ok).to.equal(false)
         t.expect(err).to.equal("mongo down")
         t.expect(h.pending[1].delivered).to.be_nil()
@@ -868,6 +896,28 @@ t.describe("entitymgr partial initialization", function()
         }
     end
 
+    t.it("cleans up partial module construction failures without retaining a lock", function()
+        local h = harness({
+            modules = {
+                bag = {
+                    new = function()
+                        return {}
+                    end,
+                },
+                mail = {
+                    new = function()
+                        error("constructor failed")
+                    end,
+                },
+            },
+        })
+        local ok, reason = h.mgr:ensure_loaded(7)
+        t.expect(ok).to.equal(false)
+        t.expect(reason).to.match("constructor failed")
+        t.expect(h.mgr:count()).to.equal(0)
+        t.expect(h.handles[#h.handles].valid).to.equal(false)
+    end)
+
     t.it("unloads every module that finished loading when the handler init fails", function()
         local calls = {}
         local handler_unloads = 0
@@ -912,9 +962,8 @@ t.describe("entitymgr partial initialization", function()
         -- 加载失败的模块没有建立任何状态，不能被 on_unload 拆一遍
         t.expect(calls.mail.loaded).to.be_nil()
         t.expect(calls.mail.unloads).to.be_nil()
-        -- pairs 顺序不确定：mail 先失败时 bag 的 on_load 根本不会跑（calls.bag 为 nil），
-        -- bag 先跑完时它的 on_unload 要补上一次。两种顺序下都不允许出现
-        -- "没 load 过却被 unload" 的模块，所以这里断言的是这个不变量本身。
+        -- 默认按名称加载，bag 已完成加载，失败回滚时只卸载 bag。
+        t.expect(calls.bag.unloads).to.equal(1)
         for _, rec in pairs(calls) do
             if rec.unloads then
                 t.expect(rec.loaded).to.equal(true)
@@ -985,12 +1034,12 @@ t.describe("毒消息隔离", function()
             error("always broken")
         end
         for i = 1, 2 do
-            local ok = h.mgr:deliver_pending(7)
+            local ok = h.mgr.delivery:pending(7)
             t.expect(ok).to.equal(false)
             t.expect(h.pending[1].attempts).to.equal(i)
             t.expect(index_of(h.events, "dead:11")).to.be_nil()
         end
-        t.expect(h.mgr:deliver_pending(7)).to.equal(true)
+        t.expect(h.mgr.delivery:pending(7)).to.equal(true)
         t.expect(h.pending[1].attempts).to.equal(3)
         t.expect(h.pending[1].dead).to.equal(true)
         t.expect(h.pending[1].dead_reason).to.match("always broken")
@@ -1012,7 +1061,7 @@ t.describe("毒消息隔离", function()
             seen[#seen + 1] = name
             entity.data.name = name
         end
-        t.expect(h.mgr:deliver_pending(7)).to.equal(true)
+        t.expect(h.mgr.delivery:pending(7)).to.equal(true)
         t.expect(h.pending[1].dead).to.equal(true)
         t.expect(seen).to.equal({ "ok" })
         t.expect(h.pending[2].delivered).to.equal(true)
@@ -1023,9 +1072,9 @@ t.describe("毒消息隔离", function()
         local h = harness()
         h.max_attempts = 2
         h.pending = { { msg_id = 11, cmd = "missing", args = {} } }
-        t.expect(h.mgr:deliver_pending(7)).to.equal(false)
+        t.expect(h.mgr.delivery:pending(7)).to.equal(false)
         t.expect(h.pending[1].dead).to.be_nil()
-        t.expect(h.mgr:deliver_pending(7)).to.equal(true)
+        t.expect(h.mgr.delivery:pending(7)).to.equal(true)
         t.expect(h.pending[1].dead).to.equal(true)
         t.expect(h.pending[1].dead_reason).to.equal("no handler for command missing")
     end)
@@ -1037,7 +1086,7 @@ t.describe("毒消息隔离", function()
         -- 加载本身会 fork 一次首轮投递，先清掉再测隔离补跑的那一次
         h.jobs = {}
         h.pending = { { msg_id = 11, cmd = "missing", args = {} } }
-        t.expect(h.mgr:deliver_pending(7)).to.equal(true)
+        t.expect(h.mgr.delivery:pending(7)).to.equal(true)
         t.expect(#h.jobs).to.equal(1)
     end)
 
@@ -1047,7 +1096,7 @@ t.describe("毒消息隔离", function()
         h.jobs = {}
         h.handler.handlers.change = function() end
         h.pending = { { msg_id = 11, cmd = "change", args = {} } }
-        t.expect(h.mgr:deliver_pending(7)).to.equal(true)
+        t.expect(h.mgr.delivery:pending(7)).to.equal(true)
         t.expect(#h.jobs).to.equal(0)
     end)
 
@@ -1060,7 +1109,7 @@ t.describe("毒消息隔离", function()
         end
         h.pending = { { msg_id = 11, cmd = "change", args = {} } }
         h.save_ok = false
-        local ok, err = h.mgr:deliver_pending(7)
+        local ok, err = h.mgr.delivery:pending(7)
         t.expect(ok).to.equal(false)
         t.expect(err).to.equal("entity persistence failed")
         t.expect(index_of(h.events, "attempt:11")).to.be_nil()
@@ -1073,7 +1122,7 @@ t.describe("毒消息隔离", function()
         h.handler.handlers.change = function() end
         h.pending = { { msg_id = 11, cmd = "change", args = {} } }
         h.ack_error = "mongo down"
-        t.expect(h.mgr:deliver_pending(7)).to.equal(false)
+        t.expect(h.mgr.delivery:pending(7)).to.equal(false)
         t.expect(index_of(h.events, "attempt:11")).to.be_nil()
         t.expect(h.pending[1].dead).to.be_nil()
     end)
@@ -1085,7 +1134,7 @@ t.describe("毒消息隔离", function()
         h.handler.handlers.change = function()
             h:expire()
         end
-        t.expect(h.mgr:deliver_pending(7)).to.equal(false)
+        t.expect(h.mgr.delivery:pending(7)).to.equal(false)
         t.expect(index_of(h.events, "attempt:11")).to.be_nil()
         t.expect(h.pending[1].dead).to.be_nil()
     end)
@@ -1096,7 +1145,7 @@ t.describe("毒消息隔离", function()
         h.max_attempts = 1
         h.pending = { { msg_id = 11, cmd = "missing", args = {} } }
         h.record_failure_error = "mongo down"
-        local ok, err = h.mgr:deliver_pending(7)
+        local ok, err = h.mgr.delivery:pending(7)
         t.expect(ok).to.equal(false)
         t.expect(err).to.equal("no handler for command missing")
         t.expect(index_of(h.events, "dead:11")).to.be_nil()
@@ -1108,7 +1157,7 @@ t.describe("毒消息隔离", function()
         h.max_attempts = 1
         h.pending = { { msg_id = 11, cmd = "missing", args = {} } }
         h.mark_dead_error = "mongo down"
-        t.expect(h.mgr:deliver_pending(7)).to.equal(false)
+        t.expect(h.mgr.delivery:pending(7)).to.equal(false)
         t.expect(h.pending[1].delivered).to.be_nil()
         t.expect(h.timers["reliable_retry:7"]).to.be_type("table")
     end)
@@ -1117,11 +1166,99 @@ t.describe("毒消息隔离", function()
         local h = harness()
         h.max_attempts = 2
         h.pending = { { msg_id = 11, cmd = "missing", args = {} } }
-        t.expect(h.mgr:deliver_pending(7)).to.equal(false)
+        t.expect(h.mgr.delivery:pending(7)).to.equal(false)
         local retry = h.timers["reliable_retry:7"]
         t.expect(retry).to.be_type("table")
-        t.expect(h.mgr:deliver_pending(7)).to.equal(true)
+        t.expect(h.mgr.delivery:pending(7)).to.equal(true)
         t.expect(retry.cancelled).to.equal(true)
+    end)
+end)
+
+t.describe("entitymgr memory entities", function()
+    local function memory(opts)
+        opts = opts or {}
+        opts.type_config = { storage = "memory", unload_delay = 10 }
+        return harness(opts)
+    end
+
+    t.it("requires explicit creation and never reads or writes MongoDB", function()
+        local h = memory()
+        t.expect(h.mgr:ensure_loaded(7)).to.equal(false)
+        local ok, entity = h.mgr:create(7, { score = 10 })
+        t.expect(ok).to.equal(true)
+        t.expect(entity.data.id).to.equal(7)
+        t.expect(entity.data.score).to.equal(10)
+        t.expect(h.mgr:create(7)).to.equal(false)
+        t.expect(h.mgr:with_entity(7, function(active)
+            active.data.score = 20
+        end)).to
+            .equal(true)
+        t.expect(h.mgr:unload(7)).to.equal(true)
+        t.expect(h.mgr:with_entity(7, function()
+            error("must not recreate")
+        end)).to
+            .equal(false)
+        for _, name in ipairs({
+            "load",
+            "save",
+            "persist",
+            "pending",
+            "recover",
+            "quarantine",
+            "force_discard",
+            "discard",
+        }) do
+            t.expect(index_of(h.events, name)).to.be_nil()
+        end
+        t.expect(h.mgr:count()).to.equal(0)
+        t.expect(h.jobs).to.equal({})
+    end)
+
+    t.it("runs module hooks and cancels timers when unloaded", function()
+        local h = memory()
+        local loads, unloads = 0, 0
+        h.handler.on_load = function(entity)
+            loads = loads + 1
+            entity:every("tick", 1, function() end)
+        end
+        h.handler.on_unload = function()
+            unloads = unloads + 1
+        end
+        local _, entity = h.mgr:create(7)
+        local tick = entity.timers.tick.obj
+        t.expect(h.mgr:unload(7)).to.equal(true)
+        t.expect(loads).to.equal(1)
+        t.expect(unloads).to.equal(1)
+        t.expect(tick.cancelled).to.equal(true)
+    end)
+
+    t.it("discards state on lease loss without attempting database recovery", function()
+        local h = memory()
+        t.expect(h.mgr:create(7)).to.equal(true)
+        h.dirty = true
+        h:expire()
+        h:run_jobs()
+        t.expect(h.mgr:count()).to.equal(0)
+        t.expect(index_of(h.events, "recover")).to.be_nil()
+        t.expect(index_of(h.events, "persist")).to.be_nil()
+    end)
+
+    t.it("does not consume reliable messages or automatically recreate a missing entity", function()
+        local h = memory()
+        t.expect(h.mgr.delivery:pending(7)).to.equal(false)
+        t.expect(h.mgr:count()).to.equal(0)
+        t.expect(index_of(h.events, "lock")).to.be_nil()
+        t.expect(index_of(h.events, "pending")).to.be_nil()
+    end)
+
+    t.it("releases the lock when initialization fails", function()
+        local h = memory()
+        h.handler.on_load = function()
+            error("initialization refused")
+        end
+        t.expect(h.mgr:create(7)).to.equal(false)
+        t.expect(h.mgr:count()).to.equal(0)
+        t.expect(h.handles[#h.handles].valid).to.equal(false)
     end)
 end)
 
@@ -1150,7 +1287,7 @@ t.describe("entitymgr addressing", function()
         for i = 1, 3 do
             h.pending[i] = { msg_id = i, cmd = "mail", args = {} }
         end
-        t.expect(table.pack(h.mgr:deliver_pending(7))).to.equal({ false, "not found", n = 2 })
+        t.expect(table.pack(h.mgr.delivery:pending(7))).to.equal({ false, "not found", n = 2 })
         for i = 1, 3 do
             t.expect(h.pending[i].dead).to.equal(true)
             t.expect(h.pending[i].dead_reason).to.equal("entity not found")
@@ -1165,7 +1302,7 @@ t.describe("entitymgr addressing", function()
         h.pending[1] = { msg_id = 1, cmd = "mail", args = {} }
         h.pending[2] = { msg_id = 2, cmd = "mail", args = {} }
         h.mark_dead_error = "not_pending"
-        h.mgr:deliver_pending(7)
+        h.mgr.delivery:pending(7)
         t.expect(count_of(h.events, "dead:1")).to.equal(1)
         t.expect(count_of(h.events, "dead:2")).to.equal(1)
     end)
@@ -1173,20 +1310,20 @@ t.describe("entitymgr addressing", function()
     t.it("tells reliable delivery which node holds the lock", function()
         local h = harness()
         h.owner = "node-b"
-        t.expect(table.pack(h.mgr:deliver_pending(7))).to.equal({ false, "lock held", "node-b", n = 3 })
+        t.expect(table.pack(h.mgr.delivery:pending(7))).to.equal({ false, "lock held", "node-b", n = 3 })
         t.expect(h.loads).to.be_nil()
     end)
 
     t.it("delivers to loaded entities only when asked not to load", function()
         local h = harness()
-        t.expect(table.pack(h.mgr:deliver_pending(7, { loaded_only = true }))).to.equal({
+        t.expect(table.pack(h.mgr.delivery:pending(7, { loaded_only = true }))).to.equal({
             false,
             h.entitymgr.NOT_LOADED,
             n = 3,
         })
         t.expect(h.loads).to.be_nil()
         h.mgr:ensure_loaded(7)
-        t.expect(h.mgr:deliver_pending(7, { loaded_only = true })).to.equal(true)
+        t.expect(h.mgr.delivery:pending(7, { loaded_only = true })).to.equal(true)
     end)
 end)
 

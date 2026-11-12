@@ -1,6 +1,7 @@
 local t = require "skytest"
 local fs = require "skyext.util.fs"
 local lfs = require "lfs"
+local errcode = require "skyext.errcode"
 
 local source = fs.join(fs.absolute(os.getenv("SKYTEST_ROOT") or lfs.currentdir()), "lualib/skyext/entity/router.lua")
 
@@ -49,6 +50,12 @@ local function harness(opts)
         end,
     }
     local fake_types = {
+        get = function()
+            return { storage = opts.storage or "mongo" }
+        end,
+        lock_key = function(type_name, id)
+            return string.format("entity/%s/%s", type_name, tostring(id))
+        end,
         calc_node = function(_, entity_id)
             -- 偶数 id 落本节点，奇数 id 落远端，方便一个用例里同时覆盖两条路
             return entity_id % 2 == 0 and "node1" or "node2"
@@ -77,6 +84,12 @@ local function harness(opts)
         ["skyext.config"] = fake_config,
         ["skyext.entity.types"] = fake_types,
         ["skyext.entity.reliable_msg"] = fake_msg,
+        ["skyext.distributed_lock"] = {
+            owner = function(key)
+                h.owner_key = key
+                return opts.owner, opts.owner_error
+            end,
+        },
         ["skyext.log"] = {
             warn = function(msg, ...)
                 h.warned = { msg = msg, ... }
@@ -93,6 +106,62 @@ local function harness(opts)
 end
 
 t.describe("entity.router", function()
+    t.it("routes explicit creation by placement", function()
+        local h = harness()
+        h.router.create("room", 1, { capacity = 4 })
+        t.expect(h.calls[1].tag).to.equal("cluster.call")
+        t.expect(h.calls[1][3]).to.equal("create_entity")
+        t.expect(h.calls[1][5]).to.equal({ capacity = 4 })
+    end)
+
+    t.it("routes loaded calls and unloads to the current owner after placement changes", function()
+        local h = harness({ owner = "node2" })
+        h.router.call_loaded("room", 2, "tick", 9)
+        t.expect(h.calls[1].tag).to.equal("cluster.call")
+        t.expect(h.calls[1][1]).to.equal("node2")
+        t.expect(h.calls[1][3]).to.equal("entity_call_loaded")
+        t.expect(h.owner_key).to.equal("entity/room/2")
+        h.router.unload("room", 2)
+        t.expect(h.calls[2][3]).to.equal("unload_entity")
+    end)
+
+    t.it("does not activate entities for loaded calls or unloads", function()
+        local h = harness()
+        t.expect(h.router.call_loaded("room", 2, "tick")).to.equal(false)
+        t.expect(h.router.unload("room", 2)).to.equal(true)
+        t.expect(h.calls).to.equal({})
+    end)
+
+    t.it("resumes sessions on their current owner without loading a different node", function()
+        local h = harness({ owner = "node2" })
+        h.router.resume_session("room", 2, "gate", ".gate_tcp", 9, "nonce", 10)
+        t.expect(h.calls[1].tag).to.equal("cluster.call")
+        t.expect(h.calls[1][1]).to.equal("node2")
+        t.expect(h.calls[1][3]).to.equal("resume_session")
+        local missing = harness()
+        t.expect(missing.router.resume_session("room", 2, "gate", ".gate_tcp", 9, "nonce", 10)).to
+            .equal(errcode.ENTITY_NOT_FOUND)
+        t.expect(missing.calls).to.equal({})
+    end)
+
+    t.it("reports owner lookup failures instead of treating them as absent entities", function()
+        local h = harness({ owner_error = "etcd unreachable" })
+        t.expect(function()
+            h.router.unload("room", 2)
+        end).to
+            .throw("etcd unreachable")
+        t.expect(h.calls).to.equal({})
+    end)
+
+    t.it("rejects reliable messages to memory entities before persisting anything", function()
+        local h = harness({ storage = "memory" })
+        t.expect(function()
+            h.router.reliable_send("room", 2, "tick", {})
+        end).to
+            .throw("persistent storage")
+        t.expect(h.saved).to.be_nil()
+    end)
+
     t.describe("call", function()
         t.it("本节点的实体直接走 skynet.call", function()
             local h = harness()

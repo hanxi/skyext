@@ -85,6 +85,16 @@ t.describe("entity types", function()
         t.expect(h.reads).to.equal(reads)
     end)
 
+    t.it("rejects operations on memory storage and invalid receipt limits", function()
+        for _, conf in ipairs({
+            { storage = "memory", operations_field = "operations" },
+            { operations_field = "operations", operation_receipt_limit = 0 },
+        }) do
+            local h = harness({ room = conf })
+            t.expect(pcall(h.mod.all)).to.equal(false)
+        end
+    end)
+
     t.it("rejects an unknown entity type", function()
         local h = harness({ role = ROLE_TYPE })
         t.expect(function()

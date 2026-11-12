@@ -512,7 +512,11 @@ t.describe("reliable_msg", function()
                 created[#created + 1] = { keys = keys, options = options }
             end
             reliable_msg.ensure_indexes()
-            t.expect(#created).to.equal(3)
+            t.expect(#created).to.equal(4)
+            t.expect(created[1].keys.name).to.equal("operation_key")
+            t.expect(created[1].keys.sparse).to.equal(true)
+            t.expect(created[1].keys.unique).to.equal(true)
+            table.remove(created, 1)
             t.expect(created[1].keys.name).to.equal("pending_seq")
             t.expect(created[1].keys[1]).to.equal({ target_type = 1 })
             t.expect(created[1].keys[4]).to.equal({ seq = 1 })

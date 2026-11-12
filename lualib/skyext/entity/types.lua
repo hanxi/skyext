@@ -5,6 +5,11 @@ local M = {}
 
 local g_types = nil
 
+function M.lock_key(type_name, entity_id)
+    assert(math.type(entity_id) == "integer", "entity id must be an integer")
+    return string.format("entity/%s/%s", type_name, tostring(entity_id))
+end
+
 local function ensure_loaded()
     if g_types then
         return
@@ -14,6 +19,18 @@ local function ensure_loaded()
     local types = config.get_table("entity_types")
     if type(types) ~= "table" then
         error("entity_types is not configured")
+    end
+    for name, conf in pairs(types) do
+        assert(type(name) == "string" and name:match("^[%w_-]+$"), "invalid entity type name")
+        if conf.operations_field then
+            assert((conf.storage or "mongo") == "mongo", "operations require persistent storage")
+            assert(
+                type(conf.operations_field) == "string" and conf.operations_field:match("^[%w_]+$"),
+                "invalid operations_field"
+            )
+            local limit = conf.operation_receipt_limit or 256
+            assert(math.type(limit) == "integer" and limit > 0, "operation_receipt_limit must be a positive integer")
+        end
     end
     g_types = types
 end

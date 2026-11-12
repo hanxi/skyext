@@ -102,6 +102,8 @@ end
 function t.start_skynet(opts)
     opts = opts or {}
     local root = fs.absolute(os.getenv("SKYTEST_ROOT") or lfs.currentdir())
+    local engine = fs.absolute(os.getenv("SKYTEST_ENGINE_ROOT") or root)
+    local game = fs.absolute(os.getenv("SKYTEST_GAME_ROOT") or fs.join(root, "example"))
     local test_file = os.getenv("SKYTEST_FILE") or ""
     local base = test_file:match("(.+)%.test%.lua$")
     local test_dir = base and fs.join(root, base .. ".test")
@@ -111,8 +113,8 @@ function t.start_skynet(opts)
 
     local conf_lines = {
         string.format("root = %q", root:gsub("\\", "/") .. "/"),
-        "skyext_root = root",
-        'game_root = root .. "example/"',
+        string.format("skyext_root = %q", engine:gsub("\\", "/") .. "/"),
+        string.format("game_root = %q", game:gsub("\\", "/") .. "/"),
         string.format("start = %q", opts.start or ""),
         'app_config_loaded = "true"',
         'include "paths.conf.lua"',
@@ -125,6 +127,8 @@ function t.start_skynet(opts)
 
     if test_dir then
         table.insert(conf_lines, string.format("luaservice = luaservice .. %q", test_dir:gsub("\\", "/") .. "/?.lua;"))
+        table.insert(conf_lines, string.format("lua_path = lua_path .. %q", test_dir:gsub("\\", "/") .. "/?.lua;"))
+        table.insert(conf_lines, string.format("lua_path = lua_path .. %q", test_dir:gsub("\\", "/") .. "/?/init.lua;"))
     end
 
     if opts.env then
@@ -134,17 +138,14 @@ function t.start_skynet(opts)
         end
     end
 
-    local conf_path = fs.join(
-        root,
-        "example",
-        "etc",
-        string.format(".skytest_child_%d_%d.conf.lua", os.time(), math.random(1, 2147483647))
-    )
+    local conf_path =
+        fs.join(game, "etc", string.format(".skytest_child_%d_%d.conf.lua", os.time(), math.random(1, 2147483647)))
     assert(not fs.mode(conf_path), "temporary config already exists: " .. conf_path)
     fs.write(conf_path, table.concat(conf_lines, "\n") .. "\n")
     local ok, child = pcall(
         process.spawn,
-        { fs.join(root, "bin", package.config:sub(1, 1) == "\\" and "skynet.exe" or "skynet"), conf_path }
+        { fs.join(engine, "bin", package.config:sub(1, 1) == "\\" and "skynet.exe" or "skynet"), conf_path },
+        { cwd = root }
     )
     if not ok then
         assert(os.remove(conf_path))

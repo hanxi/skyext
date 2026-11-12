@@ -156,7 +156,10 @@ end
 
 function Session:notify_state(state)
     if self.conf.on_state then
-        self.conf.on_state(state)
+        local ok, err = pcall(self.conf.on_state, state)
+        if not ok then
+            log.error("client state callback failed", "err", err)
+        end
     end
 end
 
@@ -185,7 +188,7 @@ function Session:request(name, param, timeout)
             skynet.wait(p)
         end
     end
-    return p.response
+    return p.response, p.received
 end
 
 function Session:send(req_id, p)
@@ -226,7 +229,10 @@ function Session:handle(bytes)
         -- 服务端推送，计数内
         self.recv = self.recv + 1
         if self.conf.on_push then
-            self.conf.on_push(a, b)
+            local pushed, err = pcall(self.conf.on_push, a, b)
+            if not pushed then
+                log.error("client push callback failed", "err", err)
+            end
         end
         return
     end
@@ -247,6 +253,7 @@ function Session:handle(bytes)
     if not UNCOUNTED_RESPONSE[p.name] then
         self.recv = self.recv + 1
     end
+    p.received = self.recv
     answer(p, response)
 end
 
@@ -309,17 +316,17 @@ function Session:do_login()
     if not param then
         return false
     end
+    self.recv = 0
+    self:fail_pending()
     local resp = self:request("login.login", param, self.handshake_timeout)
     if not resp or resp.code ~= errcode.OK then
         log.warn("login failed", "code", resp and resp.code)
         return false
     end
-    -- 全新的会话：计数清零，旧的在途请求在服务端已经不存在了
+    -- 完整登录前已清理旧请求；保留握手期间到达的推送与新请求。
     self.rid = resp.rid
     self.nonce = resp.nonce
-    self.recv = 0
     self.online = true
-    self:fail_pending()
     self:notify_state("online")
     return true
 end
@@ -381,13 +388,13 @@ function Session:heartbeat()
         skynet.sleep(self.ping_interval * 100)
         if self.online then
             local conn = self.conn
-            local resp = self:request("login.ping", { recv = self.recv }, self.ping_interval)
+            local resp, received = self:request("login.ping", { recv = self.recv }, self.ping_interval)
             if resp then
                 misses = 0
                 -- 隐式计数唯一的对账点。对不上说明两端已经错位，继续跑下去只会把
                 -- 错位的数据当正常数据用，不如立刻断开重来
-                if resp.sent ~= self.recv then
-                    log.error("downstream count desync", "client", self.recv, "server", resp.sent)
+                if resp.sent ~= received then
+                    log.error("downstream count desync", "client", received, "server", resp.sent)
                     self.nonce = nil
                     self:drop(conn)
                 end
@@ -414,7 +421,8 @@ function Session:start()
 end
 
 function Session:call(name, param)
-    return self:request(name, param)
+    local response = self:request(name, param)
+    return response
 end
 
 -- 主动丢弃当前连接，让重连协程走一遍续接。用于测试，也用于客户端自己察觉到

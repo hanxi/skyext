@@ -11,16 +11,6 @@ package.path = table.concat({
 }, ";")
 package.cpath = table.concat({ prefix .. "/luaclib/?.so", prefix .. "/skynet/luaclib/?.so", package.cpath }, ";")
 
-local fs = require "skyext.util.fs"
-local lfs = require "lfs"
-local root = fs.with_dir(prefix, lfs.currentdir)
-local context = {
-    root = root,
-    game = fs.join(root, "example"),
-    fs = fs,
-    process = require "tool_process",
-}
-
 local commands = {
     test = "test",
     serve = "serve",
@@ -33,20 +23,30 @@ local commands = {
 
 local function usage()
     print([[skyext 工具 (先执行 make build)
-用法: ./bin/skyext <command> [options]       (Unix/macOS)
-      bin\skyext.bat <command> [options]   (Windows CMD/PowerShell)
+用法: ./bin/skyext [--project <目录或配置文件>] <command> [options]
+      bin\skyext.bat [--project <目录或配置文件>] <command> [options]
+默认读取当前目录的 skyext.project.lua；未配置时使用框架自带 example。
 
   test [--cov] [--cov-c] [--match TEXT] [--timeout SECS] [targets...]
   serve <node|config>                  启动服务节点
   generate <proto|schema>              生成协议或 ORM schema（schema 需要 stylua）
-  package game                         打包示例游戏部署包 example/skyext.zip
+  package game                         打包当前游戏部署包 <game>/skyext.zip
   package framework <platform>         打包平台框架发布包 release-assets/skyext-<platform>.zip
   hotfix refresh <dir>                 刷新热更包（<dir> 相对工程根目录，如 example/hotfix/xxx）
   cov <merge|check|summary|html> ...   覆盖率工具
   schema <check|accept|retired>        对比 ORM schema 与基线，拦下不兼容改动]])
 end
 
-local command = arg[1]
+local first, selected = 1, nil
+if arg[first] == "--project" then
+    selected = arg[first + 1]
+    if not selected or selected:sub(1, 1) == "-" then
+        io.stderr:write("--project 需要目录或配置文件路径\n")
+        os.exit(1)
+    end
+    first = first + 2
+end
+local command = arg[first]
 if not command or command == "-h" or command == "--help" then
     usage()
     return
@@ -59,11 +59,12 @@ if not commands[command] then
 end
 
 local args = {}
-for i = 2, #arg do
+for i = first + 1, #arg do
     args[#args + 1] = arg[i]
 end
 
 local ok, result = xpcall(function()
+    local context = require("scripts.lib.project").context(prefix, selected)
     return require("scripts.commands." .. commands[command])(context, command, args)
 end, debug.traceback)
 if not ok then

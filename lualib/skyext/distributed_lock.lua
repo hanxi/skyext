@@ -69,6 +69,24 @@ local function parse_owner(kv)
     return owner
 end
 
+-- 线性一致地查询持锁节点，不申请锁，也不要求调用方持有节点租约。
+-- nil 表示当前没有持有者；读取失败返回 nil, reason。
+function M.owner(key)
+    assert(type(key) == "string" and key ~= "", "lock key required")
+    local ret, err = g_etcd_client:get(LOCK_PREFIX .. key)
+    if not ret or ret.status ~= 200 or type(ret.body) ~= "table" then
+        return nil, err or "etcd lock owner query failed"
+    end
+    local kv = ret.body.kvs and ret.body.kvs[1]
+    if not kv then
+        return nil
+    end
+    if type(kv.value) ~= "string" or kv.value == "" then
+        return nil, "invalid lock owner"
+    end
+    return kv.value
+end
+
 function M.try_lock(key, value, expired_cb)
     assert(type(key) == "string" and key ~= "", "lock key required")
     if g_closed then

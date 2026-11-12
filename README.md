@@ -12,7 +12,7 @@
 
 - **分层与分布式部署**：引擎模块采用 `skyext.*` 命名空间；Account、Role、Gateway、Robot 节点可分别部署（Role 自带 gate，Gateway 为可选的独立网关节点），基于 etcd 提供节点租约、服务发现、分布式锁与区服目录。
 - **游戏数据与协议**：MongoDB 持久化、ORM/schema、sproto 协议，以及可扩展的通用实体系统。
-- **客户端接入**：TCP 与 WebSocket 网关（`service/gate_tcp.lua`、`service/gate_ws.lua`，wss 走 skynet 的 ltls 模块）、JWT 登录、跨连接存活的会话与断线续接，并提供 Lua / TypeScript 客户端 SDK。
+- **客户端接入**：TCP 与 WebSocket 网关（`service/gate_tcp.lua`、`service/gate_ws.lua`，wss 走 skynet 的 ltls 模块）、JWT 登录、跨连接存活的会话与断线续接，并提供 Lua / TypeScript / C# 客户端 SDK。
 - **运维**：HTTP 服务端、日志、Prometheus 指标端点、GM 命令、代码与配表热更新、GM `shutdown` 停服编排。
 - **开发工具**：跨平台统一 CLI、伴随源码的 `.test.lua` 测试、ORM schema 兼容性门禁及 CI 检查。
 
@@ -50,7 +50,7 @@ docker compose -f example/tools/etcd/docker-compose.yml up -d
 | 路径 | 职责 |
 | --- | --- |
 | `lualib/skyext/`、`lualib/orm/`、`lualib/skytest/` | 引擎库、ORM、测试框架 |
-| `sdk/lua/`、`sdk/ts/` | 客户端 SDK（Lua / TypeScript），实现[客户端接入规范](docs/guide/client_protocol.md) |
+| `sdk/lua/`、`sdk/ts/`、`sdk/csharp/` | 客户端 SDK（Lua / TypeScript / C#），实现[客户端接入规范](docs/guide/client_protocol.md) |
 | `service/`、`public/` | 通用 skynet 服务和静态资源 |
 | `lualib-src/`、`service-src/`、`build.mk` | C 扩展、服务与构建规则 |
 | `example/nodes/`、`example/service/`、`example/lualib/` | 示例游戏的节点入口、共享服务（login/admin）与业务代码 |
@@ -85,8 +85,11 @@ SKYTEST_INTEGRATION=1 ./bin/skyext test lualib/skyext/entity/  # 含真实 Mongo
 
 - [架构概览](docs/overview.md)：节点、引擎/游戏分层与配置流向。
 - [快速上手](docs/getting-started.md)：依赖、构建、运行、测试及常见问题。
+- [独立游戏工程](docs/guide/project.md)：工程目录、CLI 配置、停服与部署包。
+- [实体开发](docs/guide/entity.md)：MongoDB / 内存实体、显式创建、模块与生命周期、路由和会话。
+- [玩家频道](docs/guide/channel.md)与[可靠实体操作](docs/guide/operations.md)：通知重放、持久发件箱和幂等恢复。
 - [登录流程](docs/guide/login.md) · [登录流程图](docs/guide/login_diagram.md) · [客户端接入规范](docs/guide/client_protocol.md)：自己写客户端 SDK 看规范。
-- [客户端 SDK](docs/guide/client_sdk.md)：官方 Lua / TypeScript 双实现的安装、快速上手、小程序 transport 适配、错误码与验收方法。
+- [客户端 SDK](docs/guide/client_sdk.md)：官方 Lua / TypeScript / C# 双实现的安装、快速上手、小程序 transport 适配、错误码与验收方法。
 - [完整客户端联调](docs/guide/fullstack_client.md)：gamepass OAuth + phaser-game 浏览器客户端（官方 TS SDK，直连 `gate_ws`），跑通正式客户端链路。
 - [热更新操作](docs/guide/hotfix.md) · [GM HTTP API](docs/guide/gm_api.md)。
 - [HTTP 服务端](docs/guide/http_server.md)：命名实例、连接与超时上限、路由注册。

@@ -134,7 +134,12 @@ local function new_holder(etcd_config)
                         return h.collection:findAndModify(opts)
                     end,
                     safe_update = function(_, ...)
-                        return h.collection:safe_update(...)
+                        local result = table.pack(h.collection:safe_update(...))
+                        if holder.lose_reply then
+                            holder.lose_reply = false
+                            error("write acknowledgement lost")
+                        end
+                        return table.unpack(result, 1, result.n)
                     end,
                     find_one = function(_, ...)
                         return h.collection:findOne(...)
@@ -328,6 +333,27 @@ t.describe("MongoDB and etcd fencing integration", function()
         t.expect(stored._version).to.equal(0)
         t.expect(stored._fence).to.equal(handle.fence)
         t.expect(h.second.dbmgr.unload(dbname, "role", "rid", 10)).to.equal(true)
+        t.expect(h.second.lock.unlock(key, handle)).to.equal(true)
+    end)
+
+    t.it("confirms an applied MongoDB write after losing its acknowledgement", function()
+        local key = "entity/role/12"
+        h.second.heartbeat()
+        local acquired, handle = h.second.lock.try_lock(key, "node-2")
+        t.expect(acquired).to.equal(true)
+        local doc = assert(h.second.dbmgr.load(dbname, "role", "rid", 12, handle, { create = true }))
+        doc.name = "first"
+        h.second.lose_reply = true
+        t.expect(h.second.dbmgr.save(dbname, "role", "rid", 12)).to.equal(false)
+        t.expect(h.collection:findOne({ rid = 12 })._version).to.equal(1)
+        t.expect(doc._version).to.equal(0)
+        doc.name = "second"
+        t.expect(h.second.dbmgr.save(dbname, "role", "rid", 12)).to.equal(true)
+        local saved = h.collection:findOne({ rid = 12 })
+        t.expect(saved.name).to.equal("second")
+        t.expect(saved._version).to.equal(2)
+        t.expect(doc._version).to.equal(2)
+        t.expect(h.second.dbmgr.unload(dbname, "role", "rid", 12)).to.equal(true)
         t.expect(h.second.lock.unlock(key, handle)).to.equal(true)
     end)
 

@@ -113,7 +113,7 @@ interface Harness {
 
 type LoginParamStub = ProtoArgs | null;
 
-function harness(): Harness {
+function harness(pingIntervalMs = 60_000): Harness {
     const h = {
         writes: [] as { conn: FakeConn; packet: FakePacket }[],
         conns: [] as FakeConn[],
@@ -143,7 +143,7 @@ function harness(): Harness {
         loginParam: () => h.loginParam,
         handshakeTimeoutMs: 200,
         reconnectDelayMs: 20,
-        pingIntervalMs: 60_000, // 语义测试里让心跳保持安静
+        pingIntervalMs,
         onPush: (name, args) => h.pushes.push({ name, args }),
         onState: (state) => h.states.push(state),
     });
@@ -211,6 +211,17 @@ describe("client.session 登录", () => {
         s.close();
     });
 
+    test("保留登录响应之前收到的推送计数", async () => {
+        const h = harness();
+        const started = h.session.start();
+        await h.settle();
+        h.pushMsg("mail.new", { mail_id: 7 });
+        h.reply(h.sent("login.login").reqId!, { code: ErrCode.OK, rid: 1, nonce: "n1" });
+        expect(await started).toBe(true);
+        expect(h.session.recv).toBe(1);
+        h.session.close();
+    });
+
     test("登录被拒时不置为在线，也不记凭据", async () => {
         const h = harness();
         const startedP = h.session.start();
@@ -236,6 +247,20 @@ describe("client.session 下行计数", () => {
         expect(s.recv).toBe(2);
         expect(h.pushes[0].name).toBe("mail.new");
         s.close();
+    });
+
+    test("pong 后立即到达的推送不会造成心跳误判", async () => {
+        const h = harness(80);
+        await h.login();
+        for (let i = 0; i < 100 && !h.writes.some(w => w.packet.name === "login.ping"); i++) await sleep(5);
+        const ping = h.sent("login.ping");
+        h.reply(ping.reqId!, { sent: 0 });
+        h.pushMsg("mail.new", {});
+        await sleep(10);
+        expect(h.session.recv).toBe(1);
+        expect(h.session.online).toBe(true);
+        expect(h.session.nonce).toBe("n1");
+        h.session.close();
     });
 
     test("ping 的回包不计数：它是传输层握手，在计数边界之外", async () => {

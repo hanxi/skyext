@@ -1,0 +1,618 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace Skyext.Client
+{
+    public enum SessionState
+    {
+        Offline, Relogin, Online
+    }
+
+    public sealed class SessionOptions
+    {
+        public IProtocolCodec Codec
+        {
+            get; set;
+        }
+        public ITransport Transport { get; set; } = new SocketTransport();
+        public Func<CancellationToken, Task<IReadOnlyList<Uri>>> ResolveEndpoints
+        {
+            get; set;
+        }
+        public Func<CancellationToken, Task<Dictionary<string, object>>> LoginParameters
+        {
+            get; set;
+        }
+        public TimeSpan ConnectTimeout { get; set; } = TimeSpan.FromSeconds(5);
+        public TimeSpan HandshakeTimeout { get; set; } = TimeSpan.FromSeconds(5);
+        public TimeSpan ReconnectDelay { get; set; } = TimeSpan.FromSeconds(1);
+        public TimeSpan PingInterval { get; set; } = TimeSpan.FromSeconds(15);
+        public int PingTolerance { get; set; } = 2;
+        public int MaxPendingRequests { get; set; } = 256;
+        // Defaults to the SynchronizationContext captured by the constructor (Unity main thread).
+        public Action<Action> Dispatch
+        {
+            get; set;
+        }
+    }
+
+    public sealed class SessionClient : IDisposable
+    {
+        private sealed class Reply
+        {
+            public Dictionary<string, object> Body;
+            public long Received;
+        }
+        private sealed class Pending
+        {
+            public string Name;
+            public Dictionary<string, object> Body;
+            public TaskCompletionSource<Reply> Completion = new TaskCompletionSource<Reply>(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+        private readonly SessionOptions options;
+        private readonly object sync = new object();
+        private readonly Dictionary<long, Pending> pending = new Dictionary<long, Pending>();
+        private readonly HashSet<long> controls = new HashSet<long>();
+        private readonly SemaphoreSlim sends = new SemaphoreSlim(1, 1);
+        private readonly SemaphoreSlim wake = new SemaphoreSlim(0, 1);
+        private readonly CancellationTokenSource stop = new CancellationTokenSource();
+        private readonly Action<Action> dispatch;
+        private ITransportConnection connection;
+        private CancellationTokenSource connectionStop;
+        private long nextRequest, received, roleId;
+        private byte[] nonce;
+        private bool online, started, closed;
+        private Task run;
+        private readonly TaskCompletionSource<bool> initial = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public event Action<SessionState> StateChanged;
+        public event Action<string, Dictionary<string, object>> Push;
+        public event Action<Exception> Error;
+
+        public SessionClient(SessionOptions options)
+        {
+            this.options = options ?? throw new ArgumentNullException(nameof(options));
+            if (options.Codec == null || options.Transport == null || options.ResolveEndpoints == null || options.LoginParameters == null)
+            {
+                throw new ArgumentException("Codec, transport, endpoints and login parameters are required");
+            }
+
+            if (options.PingTolerance < 1 || options.MaxPendingRequests < 1 || options.PingInterval <= TimeSpan.Zero
+                || options.HandshakeTimeout <= TimeSpan.Zero || options.ConnectTimeout <= TimeSpan.Zero || options.ReconnectDelay < TimeSpan.Zero)
+            {
+                throw new ArgumentException("Invalid session limits");
+            }
+
+            var context = SynchronizationContext.Current;
+            dispatch = options.Dispatch ?? (action => { if (context == null) { action(); } else { context.Post(_ => action(), null); } });
+        }
+
+        public bool Online
+        {
+            get
+            {
+                lock (sync)
+                {
+                    return online;
+                }
+            }
+        }
+        public long Received
+        {
+            get
+            {
+                lock (sync)
+                {
+                    return received;
+                }
+            }
+        }
+        public long RoleId
+        {
+            get
+            {
+                lock (sync)
+                {
+                    return roleId;
+                }
+            }
+        }
+        public byte[] Nonce
+        {
+            get
+            {
+                lock (sync)
+                {
+                    return nonce == null ? null : (byte[])nonce.Clone();
+                }
+            }
+        }
+
+        public Task<bool> StartAsync()
+        {
+            lock (sync)
+            {
+                if (started || closed)
+                {
+                    throw new InvalidOperationException("Session can only be started once");
+                }
+
+                started = true;
+                run = Task.Run(Supervise);
+            }
+            return initial.Task;
+        }
+
+        public async Task<Dictionary<string, object>> RequestAsync(string name, IDictionary<string, object> body = null,
+            CancellationToken cancellation = default)
+        {
+            var result = await Request(name, body, null, cancellation).ConfigureAwait(false);
+            return result?.Body;
+        }
+
+        public void Reconnect()
+        {
+            ITransportConnection current;
+            lock (sync)
+            {
+                current = connection;
+            }
+
+            Drop(current);
+            Signal();
+        }
+
+        public void InvalidateNonce()
+        {
+            lock (sync)
+            {
+                nonce = null;
+            }
+        }
+
+        public void Dispose()
+        {
+            ITransportConnection current;
+            lock (sync)
+            {
+                if (closed)
+                {
+                    return;
+                }
+
+                closed = true;
+                current = connection;
+                FailPending(false);
+            }
+            stop.Cancel();
+            Drop(current);
+            initial.TrySetResult(false);
+            Signal();
+        }
+
+        public async Task CloseAsync()
+        {
+            Dispose();
+            Task task;
+            lock (sync)
+            {
+                task = run;
+            }
+
+            if (task != null)
+            {
+                await task.ConfigureAwait(false);
+            }
+        }
+
+        private static bool IsControl(string name) => name == "login.login" || name == "login.resume" || name == "login.ping";
+
+        private void Notify(Action callback)
+        {
+            try
+            {
+                dispatch(() => { try { callback(); } catch (Exception ex) { try { Error?.Invoke(ex); } catch { } } });
+            }
+            catch (Exception ex) { try { Error?.Invoke(ex); } catch { } }
+        }
+
+        private void Signal()
+        {
+            try
+            {
+                wake.Release();
+            }
+            catch (SemaphoreFullException) { }
+        }
+
+        private void Drop(ITransportConnection current)
+        {
+            CancellationTokenSource cancellation;
+            lock (sync)
+            {
+                if (current == null || connection != current)
+                {
+                    return;
+                }
+
+                connection = null;
+                online = false;
+                cancellation = connectionStop;
+                FailPending(true);
+                controls.Clear();
+            }
+            cancellation?.Cancel();
+            current.Dispose();
+            Notify(() => StateChanged?.Invoke(SessionState.Offline));
+            Signal();
+        }
+
+        // Caller holds sync. Handshakes belong to a connection; business requests survive resumption.
+        private void FailPending(bool controlsOnly)
+        {
+            foreach (var pair in pending.ToArray())
+            {
+                if (controlsOnly && !IsControl(pair.Value.Name))
+                {
+                    continue;
+                }
+
+                pending.Remove(pair.Key);
+                options.Codec.ForgetResponse(pair.Key);
+                pair.Value.Completion.TrySetResult(null);
+            }
+        }
+
+        private async Task<Reply> Request(string name, IDictionary<string, object> body, TimeSpan? timeout, CancellationToken cancellation)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            Pending request;
+            long id;
+            byte[] bytes;
+            ITransportConnection current;
+            lock (sync)
+            {
+                if (closed || !started)
+                {
+                    return null;
+                }
+
+                int limit = options.MaxPendingRequests + (IsControl(name) ? 8 : 0);
+                if (pending.Count >= limit)
+                {
+                    throw new InvalidOperationException("Pending request limit reached");
+                }
+
+                if (nextRequest == long.MaxValue)
+                {
+                    throw new InvalidOperationException("Request id exhausted");
+                }
+
+                id = ++nextRequest;
+                request = new Pending { Name = name, Body = body == null ? null : new Dictionary<string, object>(body) };
+                bytes = options.Codec.EncodeRequest(name, request.Body, id);
+                pending.Add(id, request);
+                if (IsControl(name))
+                {
+                    controls.Add(id);
+                }
+
+                current = connection;
+            }
+            using (var expiry = CancellationTokenSource.CreateLinkedTokenSource(cancellation, stop.Token))
+            {
+                if (timeout.HasValue)
+                {
+                    expiry.CancelAfter(timeout.Value);
+                }
+
+                using (expiry.Token.Register(() =>
+                {
+                    lock (sync)
+                    {
+                        if (pending.Remove(id))
+                        {
+                            options.Codec.ForgetResponse(id);
+                            request.Completion.TrySetResult(null);
+                        }
+                    }
+                }))
+                {
+                    if (current != null && !request.Completion.Task.IsCompleted)
+                    {
+                        await Send(current, bytes).ConfigureAwait(false);
+                    }
+
+                    return await request.Completion.Task.ConfigureAwait(false);
+                }
+            }
+        }
+
+        private async Task Send(ITransportConnection current, byte[] bytes)
+        {
+            try
+            {
+                await sends.WaitAsync(stop.Token).ConfigureAwait(false);
+                try
+                {
+                    CancellationToken token;
+                    lock (sync)
+                    {
+                        if (connection != current)
+                        {
+                            return;
+                        }
+
+                        token = connectionStop.Token;
+                    }
+                    await current.SendAsync(bytes, token).ConfigureAwait(false);
+                }
+                finally { sends.Release(); }
+            }
+            catch (OperationCanceledException) { Drop(current); }
+            catch (Exception ex) { Notify(() => Error?.Invoke(ex)); Drop(current); }
+        }
+
+        private async Task Read(ITransportConnection current, CancellationToken cancellation)
+        {
+            try
+            {
+                while (!cancellation.IsCancellationRequested)
+                {
+                    var bytes = await current.ReceiveAsync(cancellation).ConfigureAwait(false);
+                    Packet packet = null;
+                    lock (sync)
+                    {
+                        if (connection != current)
+                        {
+                            return;
+                        }
+
+                        try
+                        {
+                            packet = options.Codec.Decode(bytes);
+                        }
+                        catch { ++received; continue; }
+                        if (packet == null)
+                        {
+                            ++received;
+                            continue;
+                        }
+                        if (packet.IsRequest)
+                        {
+                            ++received;
+                        }
+                        else
+                        {
+                            bool control = controls.Remove(packet.Session);
+                            if (!control)
+                            {
+                                ++received;
+                            }
+
+                            if (pending.TryGetValue(packet.Session, out var item))
+                            {
+                                pending.Remove(packet.Session);
+                                item.Completion.TrySetResult(new Reply { Body = packet.Body, Received = received });
+                            }
+                        }
+                    }
+                    if (packet.IsRequest)
+                    {
+                        Notify(() => Push?.Invoke(packet.Name, packet.Body));
+                    }
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                if (!cancellation.IsCancellationRequested)
+                {
+                    Notify(() => Error?.Invoke(ex));
+                }
+            }
+            finally { Drop(current); }
+        }
+
+        private async Task<bool> Establish(CancellationToken cancellation)
+        {
+            byte[] savedNonce;
+            long savedRole, savedReceived;
+            lock (sync)
+            {
+                savedNonce = nonce;
+                savedRole = roleId;
+                savedReceived = received;
+            }
+            if (savedNonce != null)
+            {
+                var reply = await Request("login.resume", new Dictionary<string, object>
+                {
+                    ["rid"] = savedRole,
+                    ["nonce"] = savedNonce,
+                    ["recv"] = savedReceived
+                }, options.HandshakeTimeout, cancellation).ConfigureAwait(false);
+                if (reply?.Body != null && reply.Body.Integer("code", -1) == 0 && reply.Body.Bytes("nonce")?.Length == 16)
+                {
+                    lock (sync)
+                    {
+                        nonce = reply.Body.Bytes("nonce");
+                        online = connection != null;
+                    }
+                    KeyValuePair<long, Pending>[] waiting;
+                    lock (sync)
+                    {
+                        waiting = pending.Where(p => !IsControl(p.Value.Name)).OrderBy(p => p.Key).ToArray();
+                    }
+
+                    foreach (var pair in waiting)
+                    {
+                        byte[] bytes;
+                        ITransportConnection current;
+                        lock (sync)
+                        {
+                            if (!pending.ContainsKey(pair.Key))
+                            {
+                                continue;
+                            }
+
+                            bytes = options.Codec.EncodeRequest(pair.Value.Name, pair.Value.Body, pair.Key);
+                            current = connection;
+                        }
+                        if (current != null)
+                        {
+                            await Send(current, bytes).ConfigureAwait(false);
+                        }
+                    }
+                    return Online;
+                }
+            }
+            Notify(() => StateChanged?.Invoke(SessionState.Relogin));
+            lock (sync)
+            {
+                nonce = null;
+                received = 0;
+                FailPending(false);
+            }
+            var parameters = await options.LoginParameters(cancellation).ConfigureAwait(false);
+            if (parameters == null)
+            {
+                return false;
+            }
+
+            var login = await Request("login.login", parameters, options.HandshakeTimeout, cancellation).ConfigureAwait(false);
+            if (login?.Body == null || login.Body.Integer("code", -1) != 0 || login.Body.Bytes("nonce")?.Length != 16)
+            {
+                return false;
+            }
+
+            lock (sync)
+            {
+                roleId = login.Body.Integer("rid");
+                nonce = login.Body.Bytes("nonce");
+                online = connection != null;
+                // Counter reset happens before login, so early pushes are retained.
+            }
+            return Online;
+        }
+
+        private async Task Heartbeat(ITransportConnection current, CancellationToken cancellation)
+        {
+            int missed = 0;
+            while (!cancellation.IsCancellationRequested)
+            {
+                await Task.Delay(options.PingInterval, cancellation).ConfigureAwait(false);
+                long count;
+                lock (sync)
+                {
+                    count = received;
+                }
+
+                var reply = await Request("login.ping", new Dictionary<string, object> { ["recv"] = count }, options.HandshakeTimeout, cancellation).ConfigureAwait(false);
+                if (reply?.Body == null)
+                {
+                    if (++missed >= options.PingTolerance)
+                    {
+                        Drop(current);
+                        return;
+                    }
+                    continue;
+                }
+                missed = 0;
+                if (reply.Body.Integer("sent", -1) != reply.Received)
+                {
+                    InvalidateNonce();
+                    Drop(current);
+                    return;
+                }
+            }
+        }
+
+        private async Task Supervise()
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                ITransportConnection current = null;
+                Task reader = null, heartbeat = null;
+                CancellationTokenSource cycle = null;
+                try
+                {
+                    var endpoints = await options.ResolveEndpoints(stop.Token).ConfigureAwait(false);
+                    foreach (var endpoint in endpoints)
+                    {
+                        using (var connect = CancellationTokenSource.CreateLinkedTokenSource(stop.Token))
+                        {
+                            connect.CancelAfter(options.ConnectTimeout);
+                            try
+                            {
+                                current = await options.Transport.ConnectAsync(endpoint, connect.Token).ConfigureAwait(false);
+                                break;
+                            }
+                            catch (Exception ex) { if (stop.IsCancellationRequested) { throw; } Notify(() => Error?.Invoke(ex)); }
+                        }
+                    }
+                    if (current != null)
+                    {
+                        cycle = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
+                        lock (sync)
+                        {
+                            connection = current;
+                            connectionStop = cycle;
+                        }
+                        reader = Read(current, cycle.Token);
+                        bool success = await Establish(cycle.Token).ConfigureAwait(false);
+                        initial.TrySetResult(success);
+                        if (success)
+                        {
+                            Notify(() => StateChanged?.Invoke(SessionState.Online));
+                            heartbeat = Heartbeat(current, cycle.Token);
+                            await Task.WhenAny(reader, heartbeat).ConfigureAwait(false);
+                        }
+                    }
+                    else
+                    {
+                        initial.TrySetResult(false);
+                    }
+                }
+                catch (OperationCanceledException) { }
+                catch (Exception ex) { initial.TrySetResult(false); Notify(() => Error?.Invoke(ex)); }
+                finally
+                {
+                    Drop(current);
+                    cycle?.Cancel();
+                    if (reader != null)
+                    {
+                        try
+                        {
+                            await reader.ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) { }
+                    }
+
+                    if (heartbeat != null)
+                    {
+                        try
+                        {
+                            await heartbeat.ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) { }
+                    }
+
+                    cycle?.Dispose();
+                }
+                if (!stop.IsCancellationRequested)
+                {
+                    try
+                    {
+                        await wake.WaitAsync(options.ReconnectDelay, stop.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) { }
+                }
+            }
+            initial.TrySetResult(false);
+        }
+    }
+}

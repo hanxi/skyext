@@ -1,0 +1,7 @@
+{
+  "name": "Skyext.Client",
+  "rootNamespace": "Skyext.Client",
+  "references": [],
+  "autoReferenced": true,
+  "noEngineReferences": true
+}

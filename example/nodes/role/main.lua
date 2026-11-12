@@ -3,7 +3,7 @@
 local skynet = require "skynet"
 local config = require "skyext.config"
 local log = require "skyext.log"
-local launcher = require "launcher"
+local launcher = require "skyext.launcher"
 
 local function launcher_entities()
     for _, type_name in ipairs({ "role", "rank" }) do
@@ -16,10 +16,10 @@ end
 
 skynet.start(function()
     log.info("role start begin")
-    launcher.launcher_node()
+    launcher.node()
     launcher_entities()
     if config.get("gate_port") then
-        launcher.launcher_gate()
+        launcher.gate()
     end
     log.info("role start finished")
     skynet.exit()

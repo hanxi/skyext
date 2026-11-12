@@ -9,6 +9,13 @@ local function harness(opts)
     opts = opts or {}
     local h = { revision = 0, locks = {} }
     local client = {}
+    function client:get(key)
+        if opts.read_error then
+            return nil, opts.read_error
+        end
+        local item = h.locks[key]
+        return { status = 200, body = { kvs = item and { { value = item.value } } or {} } }
+    end
     function client:txn(compare, success, failure)
         h.transactions = (h.transactions or 0) + 1
         local rule = assert(compare[1])
@@ -109,6 +116,19 @@ local function harness(opts)
 end
 
 t.describe("distributed lock fencing", function()
+    t.it("queries ownership without acquiring a lock or requiring a local lease", function()
+        local h = harness({ no_lease = true })
+        t.expect(h.lock.owner("room:7")).to.be_nil()
+        h.locks["/skynet/lock/room:7"] = { value = "node-b" }
+        t.expect(h.lock.owner("room:7")).to.equal("node-b")
+        t.expect(h.transactions).to.be_nil()
+    end)
+
+    t.it("distinguishes a failed ownership query from an absent lock", function()
+        local h = harness({ read_error = "etcd unavailable" })
+        t.expect(table.pack(h.lock.owner("room:7"))).to.equal({ nil, "etcd unavailable", n = 2 })
+    end)
+
     t.it("returns a fenced handle only with a live lease and never revives an expired one", function()
         local h = harness()
         local ok, first = h.lock.try_lock("role:7", "owner")

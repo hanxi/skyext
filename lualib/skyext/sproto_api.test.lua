@@ -314,17 +314,17 @@ t.describe("sproto_api failing handlers", function()
         t.expect(response.errcode).to.equal(errcode.ENTITY_LOAD_FAILED)
     end)
 
-    t.it("keeps supporting modules whose with_request returns the package itself", function()
+    t.it("requires with_request to return an acceptance boolean", function()
         local h = harness({
             with_request = function(_, f)
                 return f()
             end,
         })
         local response = h:request("role.login_info", { rid = 7 }, 20)
-        t.expect(response.name).to.equal("ok")
+        t.expect(response.errcode).to.equal(errcode.ENTITY_LOAD_FAILED)
     end)
 
-    t.it("answers an errcode when such a module drops the request", function()
+    t.it("rejects a missing with_request result", function()
         local h = harness({
             with_request = function()
                 return nil

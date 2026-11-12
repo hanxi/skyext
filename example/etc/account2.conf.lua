@@ -1,3 +1,3 @@
 app_config_path = "example/etc/nodes/account2.app.lua"
-start = "account"
+node_entry = "account"
 include "core.conf.lua"

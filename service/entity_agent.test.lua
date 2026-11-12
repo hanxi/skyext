@@ -59,16 +59,21 @@ local function harness(opts)
         h.events[#h.events + 1] = "unload_all"
         return h.unload_remaining or 0
     end
-    function fake_mgr:try_ensure_loaded(id)
-        t.expect(id).to.equal(7)
-        return not h.lock_error, h.lock_error, h.owner
-    end
     function fake_mgr:unload(id)
         t.expect(id).to.equal(7)
         h.events[#h.events + 1] = "unload"
         return h.unload_ok ~= false
     end
-    function fake_mgr:deliver_pending(id, opts)
+    function fake_mgr:create(id, initial)
+        t.expect(id).to.equal(7)
+        h.initial = initial
+        if h.create_error then
+            return false, h.create_error, h.create_owner
+        end
+        return true, entity
+    end
+    fake_mgr.delivery = {}
+    function fake_mgr.delivery:pending(id, opts)
         t.expect(id).to.equal(7)
         h.deliveries = h.deliveries + 1
         h.deliver_opts = opts
@@ -191,7 +196,7 @@ local function harness(opts)
         },
         ["skyext.entity.types"] = {
             get = function()
-                return { client_enabled = true }
+                return opts.type_config or { client_enabled = true, handler = "entity_handler.role" }
             end,
             format_agent_service_name = function()
                 return ".entity_agent:role:1"
@@ -202,7 +207,10 @@ local function harness(opts)
         },
         ["skyext.entity.entitymgr"] = {
             NOT_LOADED = "not loaded",
-            new = function()
+            new = function(_, _, loaded_handler, modules, order)
+                h.loaded_handler = loaded_handler
+                h.data_modules = modules
+                h.module_order = order
                 return fake_mgr
             end,
         },
@@ -318,26 +326,22 @@ t.describe("entity_agent serialized ingress", function()
         t.expect(h.deliveries).to.equal(2)
     end)
 
-    t.it("remote handoff uses a verified owner and requires confirmed unload", function()
+    t.it("binds new sessions on the current owner without unloading its state", function()
         local h = harness()
-        h.lock_error = "etcd unavailable"
+        h.with_entity_error = "etcd unavailable"
         t.expect(h.CMD.bind_session(7, "gate1", GATE, 9)).to.equal(errcode.LOCK_FAILED)
         t.expect(h.cluster_call).to.be_nil()
-        h.lock_error = "lock held"
+        h.with_entity_error = "lock held"
         t.expect(h.CMD.bind_session(7, "gate1", GATE, 9)).to.equal(errcode.LOCK_FAILED)
-        h.owner = "node-b"
-        h.cluster_released = false
-        t.expect(h.CMD.bind_session(7, "gate1", GATE, 9)).to.equal(errcode.IN_OTHER_NODE)
-        t.expect(h.cluster_call).to.equal({ "node-b", ".entity_agent:role:1", "unload_entity", 7 })
+        h.with_entity_owner = "node-b"
+        h.remote_reply = table.pack(true, errcode.OK, "new-nonce")
+        t.expect(table.pack(h.CMD.bind_session(7, "gate1", GATE, 9))).to.equal({ errcode.OK, "new-nonce", n = 2 })
+        t.expect(h.cluster_call).to
+            .equal({ "node-b", ".entity_agent:role:1", "bind_session_loaded", 7, "gate1", GATE, 9 })
         t.expect(h.bound["gate1/9"]).to.be_nil()
         h.cluster_error = "node down"
-        t.expect(h.CMD.bind_session(7, "gate1", GATE, 9)).to.equal(errcode.IN_OTHER_NODE)
-        h.cluster_error = nil
-        h.cluster_released = true
-        t.expect(h.CMD.bind_session(7, "gate1", GATE, 9)).to.equal(errcode.OK)
-        t.expect(h.bound["gate1/9"]).to.equal(h.entity)
-        -- 绑定成功后 gate 被指向本 agent，后续上行包直接转给它，不再经过 watchdog
-        t.expect(h.bind_owner).to.equal(".entity_agent:role:1")
+        t.expect(h.CMD.bind_session(7, "gate1", GATE, 9)).to.equal(errcode.LOCK_FAILED)
+        t.expect(h.events).to.equal({})
     end)
 
     t.it("bind_session reports SESSION_CLOSED when the gate already dropped the connection", function()
@@ -391,17 +395,17 @@ t.describe("entity_agent serialized ingress", function()
         t.expect(h.events).to.equal({})
     end)
 
-    t.it("does not hand off to itself when its previous process still holds the lock", function()
+    t.it("does not forward to itself when its previous process still holds the lock", function()
         local h = harness()
-        h.lock_error = "lock held"
-        h.owner = "node-a"
+        h.with_entity_error = "lock held"
+        h.with_entity_owner = "node-a"
         t.expect(h.CMD.bind_session(7, "gate1", GATE, 9)).to.equal(errcode.LOCK_FAILED)
         t.expect(h.cluster_calls).to.equal(0)
     end)
 
     t.it("reports a missing entity instead of a lock failure", function()
         local h = harness()
-        h.lock_error = "not found"
+        h.with_entity_error = "not found"
         t.expect(h.CMD.bind_session(7, "gate1", GATE, 9)).to.equal(errcode.ENTITY_NOT_FOUND)
     end)
 
@@ -502,6 +506,15 @@ t.describe("entity_agent serialized ingress", function()
         t.expect(table.pack(h.CMD.activate(7))).to.equal({ false, "lock held", n = 2 })
     end)
 
+    t.it("does not return internal entity objects when creating a memory entity", function()
+        local h = harness()
+        t.expect(table.pack(h.CMD.create_entity(7, { score = 5 }))).to.equal({ true, n = 1 })
+        t.expect(h.initial).to.equal({ score = 5 })
+        h.create_error = "lock held"
+        h.create_owner = "node-b"
+        t.expect(table.pack(h.CMD.create_entity(7))).to.equal({ false, "lock held", "node-b", n = 3 })
+    end)
+
     t.it("shutdown unloads every entity and reports what is left", function()
         local h = harness()
         h.unload_remaining = 2
@@ -527,7 +540,7 @@ t.describe("entity_agent serialized ingress", function()
         t.expect(h.events[#h.events]).to.equal("unbind")
     end)
 
-    t.it("propagates unload success or failure to the remote handoff caller", function()
+    t.it("propagates local unload success or failure", function()
         local h = harness()
         h.unload_ok = false
         t.expect(h.CMD.unload_entity(7)).to.equal(false)
@@ -574,6 +587,16 @@ t.describe("entity_agent module loading", function()
             { name = "bag", request = src["modules.bag.request"] },
             { name = "mail", request = src["modules.mail.request"] },
         })
+        t.expect(h.module_order).to.equal({ "bag", "note" })
+    end)
+
+    t.it("loads an explicitly configured handler from a shared namespace", function()
+        local custom = { handlers = {} }
+        local h = harness({
+            type_config = { handler = "game.entities.role.handler" },
+            module_sources = { ["game.entities.role.handler"] = custom },
+        })
+        t.expect(h.loaded_handler).to.equal(custom)
     end)
 
     t.it("only keeps init modules that expose new", function()

@@ -1,0 +1,43 @@
+# skyext C# 客户端
+
+核心库面向 .NET Standard 2.1，使用 C# 8；不依赖 Unity、反射生成器或第三方运行时包。支持 Account HTTP、标准 sproto SPB、TCP/WS、登录与会话续接、下行计数、在途请求重发和心跳检测。协议约定见 [客户端接入规范](../../docs/guide/client_protocol.md)。
+
+Unity 工程可通过 Package Manager 的本地路径导入此目录（包名 `com.skyext.client`），或导入 `Runtime/`。核心程序集 `Skyext.Client` 不引用 UnityEngine；`Unity/` 的独立程序集提供 `SessionLifecycle`。Unity 项目使用 .NET Standard 2.1 API 兼容级别。
+
+```csharp
+using Skyext.Client;
+
+var account = new AccountClient(new[] { new Uri("https://account.example.com") });
+var client = new SkyextClient(account, spbBytes, ct => PlatformTokenAsync(ct));
+// 推送可能在登录响应之前到达，先注册回调。
+client.Session.Push += (name, data) => HandlePush(name, data);
+await client.EnterGameAsync(roleId, serverId);
+var response = await client.Session.RequestAsync("role.login_info");
+long rid = ((Dictionary<string, object>)response["info"]).Integer("rid");
+
+// 退出游戏时停止后台连接与请求。
+await client.Session.CloseAsync();
+client.Dispose();
+account.Dispose();
+```
+
+正式登录由平台提供 token；`AccountClient.DevLoginAsync` 仅用于开发。Account 层还提供选服、查询角色、创角和网关列表。门面每次重连重新发现网关，仅完整登录时请求 token；`preferTcp: false` 选择 WebSocket。
+
+所有 sproto integer、会话 ID、角色 ID 和 JSON 整数使用 `long`，不能经 `float` 或 `double` 转换。binary 使用 `byte[]`；数组解码为 `List<object>`，带 key 的结构体数组解码为 `Dictionary<object, object>`。业务字段使用 `Dictionary<string, object>`，游戏可在外层提供自己的类型适配，不需要修改 SDK。
+
+`SessionClient` 构造时捕获 `SynchronizationContext`，推送、状态和错误事件通过该上下文派发。Unity 中在主线程创建会话，并在登录前注册推送事件；`await` 后的玩法代码也应保持 Unity 主线程调用规则。可将会话赋给 `SessionLifecycle.Session`，应用回到前台时重新检查连接，组件销毁时停止会话。
+
+`SessionOptions` 可调整连接与握手超时、心跳、重连间隔和在途请求上限（默认 256）。请求取消或连接结束会完成等待，取消只停止客户端等待，不能撤销服务端已执行的业务。完整登录会结束旧在途请求；关键业务应查询状态或用原业务键重试。`SessionClient` 可单独使用，也可替换 `ITransport`、`IProtocolCodec` 与回调派发器。
+
+内置传输使用原生 TCP 和 `ClientWebSocket`；WebGL、小程序等平台应实现相应 `ITransport`。核心没有动态代码生成，但 Unity 编辑器、IL2CPP 和目标平台的发布构建仍需在实际项目中验证。
+
+从框架根目录验证（测试程序使用 .NET 10 SDK）：
+
+```bash
+./bin/lua sdk/csharp/Tests~/vectors.lua
+dotnet run --project sdk/csharp/Tests~/Skyext.Client.Tests.csproj
+dotnet run --project sdk/csharp/Tests~/Skyext.Client.Tests.csproj -- --e2e http://127.0.0.1:8080
+dotnet run --project sdk/csharp/Tests~/Skyext.Client.Tests.csproj -- --e2e http://127.0.0.1:8080 ws
+```
+
+测试使用 Lua sproto 生成的字节夹具交叉验证整数、二进制、Unicode、数组、映射与浮点编码，并验证黑洞连接、重放顺序、重复包和完整重新登录。E2E 需要示例 Account 与 Role 节点及可用的 MongoDB、etcd；默认读取 `example/build/proto/sproto.spb`，可用 `SKYEXT_SPB` 指定其他路径。

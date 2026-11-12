@@ -1,5 +1,8 @@
 local skynet = require "skynet"
-local dbmgr = require "skyext.dbmgr"
+local storage = require "skyext.entity.storage"
+local types = require "skyext.entity.types"
+local entity_modules = require "skyext.entity.modules"
+local delivery = require "skyext.entity.delivery"
 local distributed_lock = require "skyext.distributed_lock"
 local timer = require "skyext.timer"
 local log = require "skyext.log"
@@ -13,16 +16,6 @@ M.__index = M
 -- 转发方据此判断可以安全地换个地方重试
 M.NOT_LOADED = "entity not loaded or lease expired"
 
--- reliable_msg 会连上 mongo，加载期 require 会把尚未配置好的连接固化下来，
--- 因此推迟到首次投递时再取
-local g_reliable_msg
-local function reliable_msg()
-    if not g_reliable_msg then
-        g_reliable_msg = require "skyext.entity.reliable_msg"
-    end
-    return g_reliable_msg
-end
-
 -- 卸载失败后的重试间隔（秒），可按实体类型用 unload_retry_delay 覆盖
 local UNLOAD_RETRY_DELAY = 5
 -- 退避上限，避免数据库/etcd 长时间故障时持续重试刷日志
@@ -34,237 +27,22 @@ local DIRTY_RECOVERY_MAX_ATTEMPTS = 8
 -- 停服时同时在卸载的实体数。每个卸载都要写一次库、删一次锁，串行做几千个实体会很久
 local SHUTDOWN_CONCURRENCY = 16
 
-function M.new(type_name, type_config, handler, data_modules)
+function M.new(type_name, type_config, handler, data_modules, module_order)
     local self = setmetatable({
         type_name = type_name,
         type_config = type_config,
+        storage = storage.new(type_config),
         handler = handler,
-        data_modules = data_modules or {},
+        modules = entity_modules.new(data_modules, module_order),
         entities = {},
         gates = {},
     }, M)
+    self.delivery = delivery.new(self)
     return self
 end
 
-local function make_lock_key(type_name, entity_id)
-    return string.format("entity/%s/%s", type_name, tostring(entity_id))
-end
-
 local function make_lock_value()
-    return config.get("cluster_node_name") or "unknown"
-end
-
-function M:_init_modules(entity)
-    if not next(self.data_modules) then
-        return
-    end
-    if entity.data.modules == nil then
-        entity.data.modules = {}
-    end
-    entity.modules = {}
-    -- on_load 已经跑完的模块；初始化中途失败时只有这些模块需要补 on_unload
-    entity.loaded_modules = {}
-    for name, mod in pairs(self.data_modules) do
-        if entity.data.modules[name] == nil then
-            entity.data.modules[name] = {}
-        end
-        entity.modules[name] = mod.new(entity, entity.data.modules[name])
-    end
-end
-
-function M:_call_modules_on_load(entity)
-    if not entity.modules then
-        return true
-    end
-    for name, mod_inst in pairs(entity.modules) do
-        if mod_inst.on_load then
-            local ok, err = xpcall(mod_inst.on_load, debug.traceback, mod_inst)
-            if not ok then
-                log.error("module on_load failed", "type", self.type_name, "id", entity.id, "module", name, "err", err)
-                return false, err
-            end
-        end
-        -- 记下已经加载完成的模块：初始化在中途失败时，这些模块的 on_unload 仍然要跑
-        entity.loaded_modules[name] = true
-    end
-    return true
-end
-
--- only_loaded: 只卸载 on_load 已经跑完的模块。初始化中途失败时必须这样，
--- 否则 on_load 没跑过的模块会被 on_unload 拆一遍不存在的状态
-function M:_call_modules_on_unload(entity, only_loaded)
-    if not entity.modules then
-        return true
-    end
-    -- 卸载失败会重试，已经完成的模块不能再跑一次 on_unload
-    local done = entity.unloaded_modules
-    if not done then
-        done = {}
-        entity.unloaded_modules = done
-    end
-    local loaded = entity.loaded_modules
-    for name, mod_inst in pairs(entity.modules) do
-        local need_unload = mod_inst.on_unload ~= nil and not done[name]
-        if need_unload and only_loaded then
-            need_unload = loaded ~= nil and loaded[name] == true
-        end
-        if need_unload then
-            local ok, err = xpcall(mod_inst.on_unload, debug.traceback, mod_inst)
-            if not ok then
-                log.error(
-                    "module on_unload failed",
-                    "type",
-                    self.type_name,
-                    "id",
-                    entity.id,
-                    "module",
-                    name,
-                    "err",
-                    err
-                )
-                return false, err
-            end
-            done[name] = true
-        end
-    end
-    return true
-end
-
--- 投递一条消息。返回 ok, reason, message_fault。
--- message_fault 为 true 表示错在消息本身（没有对应 handler、handler 抛错），
--- 重投多少次结果都一样，要计入毒消息次数；为 false 表示环境问题
--- （租约失效、落库失败、ack 写库失败），换个时间重投就能成功，不计数。
-function M:_deliver_one(entity, msg)
-    local handler_func = self.handler.handlers and self.handler.handlers[msg.cmd]
-    if not handler_func then
-        return false, string.format("no handler for command %s", tostring(msg.cmd)), true
-    end
-    local args = table.pack(table.unpack(msg.args or {}))
-    args.n = args.n + 1
-    args[args.n] = msg.msg_id
-    local ok, err = xpcall(handler_func, debug.traceback, entity, table.unpack(args, 1, args.n))
-    if not ok then
-        return false, err, true
-    end
-    if entity.invalid or not distributed_lock.is_valid(entity.handle) then
-        return false, "lease expired during handler", false
-    end
-    local tc = self.type_config
-    if not dbmgr.save(tc.db_name, tc.db_coll, tc.id_field, entity.id) then
-        return false, "entity persistence failed", false
-    end
-    if entity.invalid or not distributed_lock.is_valid(entity.handle) then
-        return false, "lease expired during persistence", false
-    end
-    local acked, reason = reliable_msg().mark_delivered(msg.msg_id)
-    if not acked and reason ~= "already_delivered" then
-        return false, reason, false
-    end
-    return true
-end
-
--- 累计一条消息的投递失败次数，到上限则移入死信队列。
--- 返回 true 表示消息已被隔离，调用方可以跳过它继续处理后面的消息；
--- 返回 false 表示它还留在队列头部，整批投递必须停下来重试。
-function M:_quarantine(entity, msg, reason)
-    local rmsg = reliable_msg()
-    local attempts, record_err = rmsg.record_failure(msg.msg_id, reason)
-    if not attempts then
-        -- 次数记不上就不能判死：宁可继续重投，也不能凭未知次数把消息误隔离
-        log.error(
-            "reliable message attempt count failed",
-            "type",
-            self.type_name,
-            "id",
-            entity.id,
-            "msg_id",
-            msg.msg_id,
-            "err",
-            record_err
-        )
-        return false
-    end
-    local max_attempts = rmsg.max_attempts()
-    if attempts < max_attempts then
-        log.error(
-            "reliable message delivery failed",
-            "type",
-            self.type_name,
-            "id",
-            entity.id,
-            "cmd",
-            msg.cmd,
-            "msg_id",
-            msg.msg_id,
-            "attempts",
-            attempts,
-            "max_attempts",
-            max_attempts,
-            "err",
-            reason
-        )
-        return false
-    end
-    if not rmsg.mark_dead(msg.msg_id, reason) then
-        return false
-    end
-    log.error(
-        "reliable message moved to dead letter queue",
-        "type",
-        self.type_name,
-        "id",
-        entity.id,
-        "cmd",
-        msg.cmd,
-        "msg_id",
-        msg.msg_id,
-        "attempts",
-        attempts,
-        "err",
-        reason
-    )
-    return true
-end
-
-function M:_deliver_pending_msgs(entity)
-    local rmsg = reliable_msg()
-    local msgs = rmsg.load_pending(self.type_name, entity.id, { max_count = rmsg.DEFAULT_PAGE_SIZE })
-    local quarantined = 0
-    for _, msg in ipairs(msgs) do
-        if entity.invalid or not distributed_lock.is_valid(entity.handle) then
-            return false, "lease expired"
-        end
-        local ok, reason, message_fault = self:_deliver_one(entity, msg)
-        if not ok then
-            if not message_fault then
-                log.error(
-                    "reliable message delivery deferred",
-                    "type",
-                    self.type_name,
-                    "id",
-                    entity.id,
-                    "msg_id",
-                    msg.msg_id,
-                    "err",
-                    reason
-                )
-                return false, reason
-            end
-            -- 毒消息没达到上限时仍然卡在队首：消息之间可能有先后依赖，
-            -- 不能为了让队列往前走就跳过一条还可能成功的消息
-            if not self:_quarantine(entity, msg, reason) then
-                return false, reason
-            end
-            quarantined = quarantined + 1
-        end
-    end
-    if quarantined > 0 or #msgs == rmsg.DEFAULT_PAGE_SIZE then
-        -- 隔离掉毒消息后被它挡住的消息已经可以投递了，立刻再跑一轮
-        skynet.fork(function()
-            self:deliver_pending(entity.id)
-        end)
-    end
-    return true
+    return assert(config.get("cluster_node_name"), "cluster_node_name is not configured")
 end
 
 -- 实体对象上的方法，handler 和数据模块里用 entity:every(...) 这样调用
@@ -280,6 +58,18 @@ end
 -- 一次性定时器，语义同 every
 function entity_methods:after(name, sec, fn)
     self.entity_mgr:_arm_timer(self, name, sec, fn, false)
+end
+
+function entity_methods:save()
+    assert(self.entity_mgr.storage.persistent, "memory entities cannot be saved")
+    if self.invalid or not distributed_lock.is_valid(self.handle) then
+        return false
+    end
+    return self.entity_mgr.storage.save(self.id)
+end
+
+function entity_methods:operation(key, input, callback)
+    return require("skyext.entity.operations").run(self, key, input, callback)
 end
 
 function entity_methods:cancel_timer(name)
@@ -410,33 +200,16 @@ function M:_kick_client(entity, reason)
 end
 
 function M:_forget_entity(entity)
+    if entity.channels then
+        require("skyext.channel").detach(entity)
+    end
     self:_cancel_all_timers(entity)
     self:_cancel_unload_timer(entity)
-    self:_cancel_delivery_retry(entity)
+    self.delivery:cancel(entity)
     self:_cancel_unload_retry(entity)
     if self.entities[entity.id] == entity then
         self.entities[entity.id] = nil
     end
-end
-
-function M:_cancel_delivery_retry(entity)
-    if entity.delivery_retry then
-        entity.delivery_retry:cancel()
-        entity.delivery_retry = nil
-    end
-end
-
-function M:_schedule_delivery_retry(entity)
-    if entity.delivery_retry or entity.invalid or entity.unloading or not distributed_lock.is_valid(entity.handle) then
-        return
-    end
-    entity.delivery_retry = timer.timeout("reliable_retry:" .. tostring(entity.id), 5, function()
-        entity.delivery_retry = nil
-        local ok, err = self:deliver_pending(entity.id)
-        if not ok then
-            log.warn("reliable delivery retry failed", "id", entity.id, "err", err)
-        end
-    end)
 end
 
 function M:_with_gate(entity_id, f)
@@ -465,7 +238,7 @@ function M:_on_lock_expired(entity_id, handle)
     entity.invalid = true
     self:_cancel_all_timers(entity)
     self:_cancel_unload_timer(entity)
-    self:_cancel_delivery_retry(entity)
+    self.delivery:cancel(entity)
     self:_cancel_unload_retry(entity)
     self:_kick_client(entity, "lease lost")
     log.error("entity quarantined after lease loss", "type", self.type_name, "id", entity_id)
@@ -474,7 +247,7 @@ function M:_on_lock_expired(entity_id, handle)
     end)
 end
 
-function M:_ensure_loaded(entity_id)
+function M:_ensure_loaded(entity_id, initial)
     local entity = self.entities[entity_id]
     if entity then
         if entity.invalid or not distributed_lock.is_valid(entity.handle) then
@@ -492,8 +265,7 @@ function M:_ensure_loaded(entity_id)
         return false, "node shutting down"
     end
 
-    local tc = self.type_config
-    local lock_key = make_lock_key(self.type_name, entity_id)
+    local lock_key = types.lock_key(self.type_name, entity_id)
     local ok, handle, owner = distributed_lock.try_lock(lock_key, make_lock_value(), function(expired)
         self:_on_lock_expired(entity_id, expired)
     end)
@@ -501,8 +273,7 @@ function M:_ensure_loaded(entity_id)
         return false, handle, owner
     end
 
-    local loaded, data, err =
-        pcall(dbmgr.load, tc.db_name, tc.db_coll, tc.id_field, entity_id, handle, { create = tc.auto_create == true })
+    local loaded, data, err = pcall(self.storage.load, entity_id, handle, initial)
     if not loaded or not data or not distributed_lock.is_valid(handle) then
         local reason
         if not loaded then
@@ -512,7 +283,7 @@ function M:_ensure_loaded(entity_id)
         else
             -- 数据读上来了但租约没了：dbmgr 里的缓存必须回收，否则定时保存会带着失效租约重试
             reason = "lease expired during load"
-            if not dbmgr.discard_clean(tc.db_name, tc.db_coll, entity_id, handle) then
+            if not self.storage.discard_clean(entity_id, handle) then
                 log.error("loaded entity cache retained after lease loss", "type", self.type_name, "id", entity_id)
             end
         end
@@ -520,8 +291,7 @@ function M:_ensure_loaded(entity_id)
             distributed_lock.unlock(lock_key, handle)
         end
         if reason == "not found" then
-            -- 类型没开 auto_create，ID 对应的文档不存在：多半是调用方传错了 ID
-            log.warn("entity not found", "type", self.type_name, "id", entity_id)
+            -- 未开启自动创建，且没有可加载的状态，由调用方处理缺失。
             return false, reason
         end
         log.error("entity load failed", "type", self.type_name, "id", entity_id, "err", reason)
@@ -539,8 +309,11 @@ function M:_ensure_loaded(entity_id)
     self.entities[entity_id] = entity
 
     local initialized, init_err = xpcall(function()
-        self:_init_modules(entity)
-        local hooks_ok, hook_err = self:_call_modules_on_load(entity)
+        if self.type_config.operations_field then
+            require("skyext.entity.operations").validate(entity)
+        end
+        self.modules:init(entity)
+        local hooks_ok, hook_err = self.modules:load(entity)
         assert(hooks_ok, hook_err)
         if self.handler.on_load then
             self.handler.on_load(entity)
@@ -550,7 +323,7 @@ function M:_ensure_loaded(entity_id)
         local reason = init_err or "lease expired during initialization"
         log.error("entity initialization failed", "type", self.type_name, "id", entity_id, "err", reason)
         -- handler.on_load 没有跑完，对应的 handler.on_unload 不能执行；
-        -- 但 on_load 已经成功的数据模块必须补跑 on_unload（见 _call_modules_on_unload）。
+        -- 但 on_load 已经成功的数据模块必须补跑 on_unload（见 modules:unload）。
         -- 其余交给统一的卸载流程：租约还在就落库后解锁，租约没了就只丢弃干净缓存，
         -- 失败则保持 unloading 并重试
         entity.init_failed = true
@@ -560,15 +333,27 @@ function M:_ensure_loaded(entity_id)
         return false, reason
     end
 
+    if self.type_config.operations_field then
+        require("skyext.entity.operations").start(entity)
+    end
     self:_start_unload_timer(entity)
-    skynet.fork(function()
-        local delivered, deliver_err = self:deliver_pending(entity_id)
-        if not delivered then
-            log.warn("pending reliable messages retained", "id", entity_id, "err", deliver_err)
-        end
-    end)
+    self.delivery:start(entity_id)
     log.info("entity loaded", "type", self.type_name, "id", entity_id, "fence", handle.fence)
     return true, entity
+end
+
+-- 显式创建内存实体；普通调用不会让已经销毁的临时实体重新出现。
+function M:create(entity_id, initial)
+    if self.storage.persistent then
+        return false, "explicit create requires memory storage"
+    end
+    assert(initial == nil or type(initial) == "table", "initial entity data must be a table")
+    return self:_with_gate(entity_id, function()
+        if self.entities[entity_id] then
+            return false, "entity already exists"
+        end
+        return self:_ensure_loaded(entity_id, initial or {})
+    end)
 end
 
 function M:ensure_loaded(entity_id)
@@ -577,14 +362,10 @@ function M:ensure_loaded(entity_id)
     end)
 end
 
-function M:try_ensure_loaded(entity_id)
-    return self:ensure_loaded(entity_id)
-end
-
 function M:with_entity(entity_id, f)
     return self:_with_gate(entity_id, function()
         -- 第三个返回值是锁的当前持有节点：路由随集群成员搬家后，调用方要靠它
-        -- 找到上一个 owner 去要实体
+        -- 找到上一个 owner 转发调用
         local ok, entity, owner = self:_ensure_loaded(entity_id)
         if not ok then
             return false, entity, owner
@@ -619,81 +400,6 @@ function M:with_loaded_entity(entity_id, f)
     end)
 end
 
--- 实体不存在（类型没开 auto_create、库里也没有这份文档）时，发给它的 pending 消息
--- 永远投不出去，又不会过期（TTL 索引只清已投递的）。整批移进死信队列，
--- 文档后来补上了还能用 dlq_replay 重放。调用方必须已经持有该实体的 gate
-function M:_dead_letter_missing(entity_id)
-    local rmsg = reliable_msg()
-    local moved = 0
-    while true do
-        local msgs = rmsg.load_pending(self.type_name, entity_id, { max_count = rmsg.DEFAULT_PAGE_SIZE })
-        for _, msg in ipairs(msgs) do
-            local ok, err = rmsg.mark_dead(msg.msg_id, "entity not found")
-            if not ok and err ~= "not_pending" then
-                log.error("dead-letter for missing entity failed", "type", self.type_name, "id", entity_id, "err", err)
-                return moved
-            end
-            moved = moved + 1
-        end
-        if #msgs < rmsg.DEFAULT_PAGE_SIZE then
-            break
-        end
-    end
-    if moved > 0 then
-        log.error(
-            "reliable messages for a missing entity moved to dead letter queue",
-            "type",
-            self.type_name,
-            "id",
-            entity_id,
-            "count",
-            moved
-        )
-    end
-    return moved
-end
-
--- 投递实体的 pending 可靠消息。返回 true，或 false, reason, owner：
--- 锁在别的节点手里时 reason 为 "lock held"，owner 是持锁节点，调用方可以把唤醒转给它。
--- opts.loaded_only 为真时只投给本地已加载的实体，不会为了投递去加载
-function M:deliver_pending(entity_id, opts)
-    local run = (opts and opts.loaded_only) and self.with_loaded_entity or self.with_entity
-    local result = table.pack(pcall(run, self, entity_id, function(entity)
-        return self:_deliver_pending_msgs(entity)
-    end))
-    local err, owner
-    if not result[1] then
-        err = result[2]
-    elseif not result[2] then
-        err, owner = result[3], result[4]
-    elseif not result[3] then
-        err = result[4]
-    else
-        local entity = self.entities[entity_id]
-        if entity then
-            self:_cancel_delivery_retry(entity)
-        end
-        return true
-    end
-    if err == "not found" then
-        local ok, dead_err = pcall(self._with_gate, self, entity_id, function()
-            -- 排队期间文档可能已经补上、实体已经加载，这时消息照常投递，不能移走
-            if not self.entities[entity_id] then
-                self:_dead_letter_missing(entity_id)
-            end
-        end)
-        if not ok then
-            log.error("dead-letter for missing entity failed", "type", self.type_name, "id", entity_id, "err", dead_err)
-        end
-        return false, err
-    end
-    local entity = self.entities[entity_id]
-    if entity then
-        self:_schedule_delivery_retry(entity)
-    end
-    return false, err, owner
-end
-
 -- 卸载中途失败：钩子可能已经拆掉了部分状态，实体必须继续拒绝请求，
 -- 同时断开客户端并安排重试，直到卸载真正完成
 function M:_abort_unload(entity, reason)
@@ -709,8 +415,7 @@ end
 -- 同时还挂在回存轮上每一轮刷一条写入被拒的日志，只能靠重启进程清掉。
 function M:_recover_dirty(entity)
     local entity_id = entity.id
-    local tc = self.type_config
-    dbmgr.quarantine(tc.db_name, tc.db_coll, entity_id, entity.handle)
+    self.storage.quarantine(entity_id, entity.handle)
 
     local attempts = (entity.recovery_attempts or 0) + 1
     entity.recovery_attempts = attempts
@@ -729,12 +434,12 @@ function M:_recover_dirty(entity)
             "detail",
             detail
         )
-        dbmgr.discard(tc.db_name, tc.db_coll, entity_id, entity.handle)
+        self.storage.discard(entity_id, entity.handle)
         self:_forget_entity(entity)
         return true
     end
 
-    local lock_key = make_lock_key(self.type_name, entity_id)
+    local lock_key = types.lock_key(self.type_name, entity_id)
     local locked, handle = distributed_lock.try_lock(lock_key, make_lock_value(), function(expired)
         self:_on_lock_expired(entity_id, expired)
     end)
@@ -747,13 +452,12 @@ function M:_recover_dirty(entity)
         return false
     end
 
-    local recovered, reason, detail =
-        dbmgr.recover(tc.db_name, tc.db_coll, tc.id_field, entity_id, entity.handle, handle)
+    local recovered, reason, detail = self.storage.recover(entity_id, entity.handle, handle)
     if recovered then
         -- 改动已经在新租约下落库，dbmgr 缓存也清掉了，只剩释放这把新锁
         entity.handle = handle
         entity.invalid = nil
-        entity.persisted = true
+        entity.storage_unloaded = true
         log.info("dirty entity recovered", "type", self.type_name, "id", entity_id, "fence", handle.fence)
         return self:_release_lock(entity)
     end
@@ -788,20 +492,20 @@ function M:_recover_dirty(entity)
     return false
 end
 
--- 数据已经落库、dbmgr 缓存也已清掉，只剩释放锁。失败时必须保留实体（handle 不能丢），
+-- 存储卸载已经完成，只剩释放锁。失败时必须保留实体（handle 不能丢），
 -- 否则没有人能再去释放这把锁。
 function M:_release_lock(entity)
     local entity_id = entity.id
     self:_kick_client(entity, "entity unloaded")
     if not distributed_lock.is_valid(entity.handle) then
         -- 租约已经失效，key 会随租约被 etcd 回收，这里再持有实体没有意义，
-        -- 数据此前已在有效租约下落库，直接丢掉内存对象是安全的
-        log.error("entity persisted but lease was lost before release", "type", self.type_name, "id", entity_id)
+        -- 存储卸载已经完成，直接丢掉内存对象即可
+        log.error("entity storage unloaded but lease was lost before release", "type", self.type_name, "id", entity_id)
         self:_forget_entity(entity)
         return true
     end
-    if not distributed_lock.unlock(make_lock_key(self.type_name, entity_id), entity.handle) then
-        log.error("entity persisted but lock release was not confirmed", "type", self.type_name, "id", entity_id)
+    if not distributed_lock.unlock(types.lock_key(self.type_name, entity_id), entity.handle) then
+        log.error("entity storage unloaded but lock release was not confirmed", "type", self.type_name, "id", entity_id)
         self:_schedule_unload_retry(entity)
         return false
     end
@@ -813,15 +517,14 @@ end
 -- 卸载实体本体，调用者必须已经持有该实体的 gate
 function M:_unload_entity(entity)
     local entity_id = entity.id
-    local tc = self.type_config
     self:_cancel_all_timers(entity)
     self:_cancel_unload_timer(entity)
-    self:_cancel_delivery_retry(entity)
+    self.delivery:cancel(entity)
     self:_cancel_unload_retry(entity)
     entity.unloading = true
 
-    if entity.persisted then
-        -- 上一次卸载已经落库，只需要补上释放锁这一步，不能重复跑钩子和落库
+    if entity.storage_unloaded then
+        -- 上一次存储卸载已经完成，只需要补上释放锁，不能重复跑钩子和存储操作
         return self:_release_lock(entity)
     end
 
@@ -829,7 +532,7 @@ function M:_unload_entity(entity)
         entity.invalid = true
         self:_kick_client(entity, "lease lost")
         -- 干净的缓存直接丢掉就行，库里已经是最新的
-        if dbmgr.discard_clean(tc.db_name, tc.db_coll, entity_id, entity.handle) then
+        if self.storage.discard_clean(entity_id, entity.handle) then
             self:_forget_entity(entity)
             return true
         end
@@ -843,7 +546,7 @@ function M:_unload_entity(entity)
                 self.handler.on_unload(entity)
                 entity.handler_unloaded = true
             end
-            local modules_ok, module_err = self:_call_modules_on_unload(entity, init_failed)
+            local modules_ok, module_err = self.modules:unload(entity, init_failed)
             assert(modules_ok, module_err)
         end, debug.traceback)
         if not hooks_ok then
@@ -854,12 +557,12 @@ function M:_unload_entity(entity)
         entity.unload_hooks_run = true
     end
 
-    if not dbmgr.unload(tc.db_name, tc.db_coll, tc.id_field, entity_id) then
+    if not self.storage.unload(entity_id) then
         log.error("entity save failed on unload", "type", self.type_name, "id", entity_id)
         self:_abort_unload(entity, "persistence failed")
         return false
     end
-    entity.persisted = true
+    entity.storage_unloaded = true
     return self:_release_lock(entity)
 end
 

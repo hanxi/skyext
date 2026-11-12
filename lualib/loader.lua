@@ -50,18 +50,11 @@ _G.require = (require "skynet.require").require
 
 local skynet = require "skynet"
 local game_root = skynet.getenv("game_root") or "./"
-local start = skynet.getenv("start")
-
--- 节点独有库 prepend（优先于游戏/引擎/skynet）
-local node_lualib = game_root
-    .. "nodes/"
-    .. start
-    .. "/lualib/?.lua;"
-    .. game_root
-    .. "nodes/"
-    .. start
-    .. "/lualib/?/init.lua;"
-package.path = node_lualib .. package.path
+local node_entry = skynet.getenv("node_entry")
+if node_entry then
+    local node_root = game_root .. "nodes/" .. node_entry .. "/lualib/"
+    package.path = node_root .. "?.lua;" .. node_root .. "?/init.lua;" .. package.path
+end
 
 -- 节点根目录 prepend（优先于节点独有库）
 if service_path then

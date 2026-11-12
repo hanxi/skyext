@@ -3,6 +3,26 @@ local log = require "skyext.log"
 local M = {}
 
 M.handlers = {}
+M.operations = {}
+
+-- 回调只修改草稿；余额和待发通知在同一文档中落库。
+function M.handlers.transfer_coins(entity, key, target, amount)
+    assert(math.type(target) == "integer" and target ~= entity.id, "invalid target")
+    assert(math.type(amount) == "integer" and amount > 0, "invalid amount")
+    return entity:operation(key, { target = target, amount = amount }, function(draft, tx, input)
+        assert(draft.coins >= input.amount, "insufficient coins")
+        draft.coins = draft.coins - input.amount
+        tx.send("role", input.target, "credit_coins", { input.amount })
+        return { balance = draft.coins }
+    end)
+end
+
+function M.operations.credit_coins(draft, _, amount)
+    assert(math.type(amount) == "integer" and amount > 0, "invalid amount")
+    assert(draft.coins <= math.maxinteger - amount, "balance overflow")
+    draft.coins = draft.coins + amount
+    return { balance = draft.coins }
+end
 
 function M.handlers.get_online_info(entity)
     if not entity.session then

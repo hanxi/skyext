@@ -30,7 +30,7 @@ return function(ctx, _, args)
     end
     assert((kind == "proto" or kind == "schema") and not args[2], "用法: generate <proto|schema>")
     local fs = ctx.fs
-    local parser = fs.join(ctx.root, "3rd/sprotodump")
+    local parser = fs.join(ctx.engine, "3rd/sprotodump")
     assert(
         fs.mode(fs.join(parser, "core.lua")) == "file",
         "missing sprotodump: git submodule update --init 3rd/sprotodump"
@@ -43,7 +43,10 @@ return function(ctx, _, args)
             for i, file in ipairs(files) do
                 files[i] = "proto/" .. file
             end
-            run_script(fs.join(ctx.game, "tools/proto2spb.lua"), files)
+            for _, file in ipairs(sproto_files(fs, fs.join(ctx.engine, "proto"))) do
+                files[#files + 1] = fs.join(ctx.engine, "proto", file)
+            end
+            run_script(fs.join(ctx.engine, "scripts/tools/proto2spb.lua"), files)
             assert(fs.mode("build/proto/sproto.spb") == "file", "protocol output not generated")
         else
             local output = "build/lualib/game/orm"
@@ -52,12 +55,13 @@ return function(ctx, _, args)
             for i, file in ipairs(files) do
                 files[i] = "schema/" .. file
             end
+            table.insert(files, fs.join(ctx.engine, "schema/entity_operations.sproto"))
             local definition = output .. "/schema_define.lua"
             local schema = output .. "/schema.lua"
             table.insert(files, 1, definition)
-            run_script(fs.join(ctx.root, "scripts/tools/sproto_orm/sproto2lua.lua"), files)
+            run_script(fs.join(ctx.engine, "scripts/tools/sproto_orm/sproto2lua.lua"), files)
             assert(fs.mode(definition) == "file", "schema definitions not generated")
-            run_script(fs.join(ctx.root, "scripts/tools/sproto_orm/gen_schema.lua"), { schema, definition })
+            run_script(fs.join(ctx.engine, "scripts/tools/sproto_orm/gen_schema.lua"), { schema, definition })
             assert(fs.mode(schema) == "file", "schema not generated")
             local code = ctx.process.run({ "stylua", fs.join(ctx.game, output) }, { cwd = ctx.root })
             assert(code == 0, "stylua failed (install stylua to format generated schema)")

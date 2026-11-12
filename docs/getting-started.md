@@ -86,7 +86,7 @@ CLI 的 `serve` 会自动切换到仓库根目录。直接使用 skynet 时**不
 
 | 层级 | 示例路径 | 作用 |
 | --- | --- | --- |
-| 节点启动配置 | `example/etc/account1.conf.lua` | 设置 `start`、`app_config_path`，并引用 `core.conf.lua` |
+| 节点启动配置 | `example/etc/account1.conf.lua` | 设置 `node_entry`、`app_config_path`，并引用 `core.conf.lua` |
 | 核心与搜索路径 | `example/etc/core.conf.lua`、`example/etc/paths.conf.lua` | 定义仓库根目录、Lua/C 模块与服务搜索路径 |
 | 应用配置 | `example/etc/nodes/account1.app.lua`、`common.app.lua` | HTTP 端口、日志、MongoDB、etcd、登录密钥等业务参数 |
 
@@ -120,12 +120,12 @@ local secret = config.get("login_jwt_secret")
 curl -H "Authorization: Bearer <gm_auth_token>" "http://127.0.0.1:9092/gm/execute?cmd=shutdown&timeout=60"
 ```
 
-命令立刻返回，进度看日志：停止接入 → 卸载全部实体（落库、释放锁、踢下在线玩家）→ 释放资源 → 撤销节点租约 → 退出进程。有实体卸不掉时进程保持运行，排查后可以再发一次。没有实体的节点（如 Account）走同一个命令，只是少了卸载那一步。直接杀进程会丢掉上次回存（`db_save_interval`，示例为 3 分钟）之后的改动，实体锁和节点注册也要等 30 秒租约过期才会被清掉；完整编排见[架构概览](overview.md)。
+命令立刻返回，进度看日志：停止接入 → 排空业务（drain 钩子）→ 卸载全部实体（落库、释放锁、踢下在线玩家）→ 释放资源 → 撤销节点租约 → 退出进程。钩子失败或有实体卸不掉时进程保持运行，排查后可以再发一次。没有实体的节点（如 Account）走同一个命令，只是少了卸载那一步。直接杀进程会丢掉上次回存（`db_save_interval`，示例为 3 分钟）之后的改动，实体锁和节点注册也要等 30 秒租约过期才会被清掉；完整编排见[架构概览](overview.md)。
 
 ## 6. 测试、检查与打包
 
 ```bash
-./bin/skyext test                           # 默认扫描 lualib/、service/、example/、sdk/
+./bin/skyext test                           # 默认扫描 lualib/、service/、example/、sdk/、scripts/
 ./bin/skyext test lualib/skyext/errcode.test.lua
 ./bin/skyext test --match errcode           # 按路径子串过滤测试文件
 ./bin/skyext test --cov                     # 顺带收集 Lua 覆盖率，产物在 coverage/
@@ -139,6 +139,8 @@ make -C example lint                        # 示例游戏 luacheck
 测试文件与源码相邻，每个测试文件在独立的 skynet 进程中运行（默认超时 120 秒，可用 `--timeout` 调整）。命名 `*.integration.test.lua` 的测试连真实 MongoDB/etcd，只在 `SKYTEST_INTEGRATION=1` 时运行，地址可用 `MONGO_HOST`、`MONGO_PORT`、`ETCD_ENDPOINTS` 覆盖。
 
 游戏部署包会排除 `*.test.lua` 与测试运行器生成的临时配置；框架源码包也会排除临时测试配置，避免将构建机的绝对路径带入发布物。`package framework` 的平台名只是产物文件名（CI 用 `linux`、`macosx`、`windows`、`freebsd`），打出来的二进制就是当前机器构建的那一份；正式发布由 GitHub Actions 在 `v*` 标签上构建，不要把本地 Linux 产物当作其他平台的二进制。
+
+独立游戏仓库的目录、工程配置、实体模块与部署方式见[独立游戏工程](guide/project.md)。
 
 ## 常见问题
 

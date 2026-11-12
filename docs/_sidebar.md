@@ -4,6 +4,10 @@
 - [不做的事](non-goals.md)
 
 - **使用指南**
+  - [独立游戏工程](guide/project.md)
+  - [实体开发](guide/entity.md)
+  - [玩家频道](guide/channel.md)
+  - [可靠实体操作](guide/operations.md)
   - [登录流程](guide/login.md)
   - [登录流程图](guide/login_diagram.md)
   - [客户端接入规范](guide/client_protocol.md)

@@ -26,7 +26,11 @@ if #sproto_files == 0 then
     return
 end
 table.sort(sproto_files)
-local str_sproto_files = table.concat(sproto_files, " ")
+local display_files = {}
+for i, path in ipairs(sproto_files) do
+    display_files[i] = "schema/" .. path:match("[^/\\]+$")
+end
+local str_sproto_files = table.concat(display_files, " ")
 
 local sprotodump_parse_core = require "core"
 local sprotodump_util = require "util"

@@ -1,5 +1,6 @@
 # 通用实体系统
 
+> 实际开发接口与重构后的模块边界见[实体开发](../guide/entity.md)，工程接入见[独立游戏工程](../guide/project.md)。
 > **状态：已实现。** 核心组件（types / placement / router / entitymgr / reliable_msg / session / entity_agent / entity_agentmgr）均在主线上运行。示例工程里 `role`（客户端实体）和 `rank`（`scope = "game"` 的常驻单例）两个类型都走实体系统：`example/nodes/role/main.lua` 对 `{"role", "rank"}` 各起一个 `entity_agentmgr` 并 `call(mgr, "lua", "start")`。客户端接入走**会话层**（`skyext.entity.session` + `service/gate_tcp.lua` / `service/gate_ws.lua`）：连接落在网关上，实体只持有连接记录与会话状态，节点形态见 [架构总览](../overview.md)。
 
 ## 概述
@@ -173,9 +174,8 @@ entity_types = {
 为什么不直接让持锁节点卸载：卸载会把在线玩家踢下线，扩一次容就掉一批人；两边成员视图短暂不一致时，
 实体还会被来回搬。粘性路由下，实体在旧节点自然卸载（玩家下线、闲置超时、停服）之后，下一次加载才落到新节点。
 
-**登录交接**：只有客户端重新登录（`bind_session`）时才把实体要过来——向持锁节点发一次 `unload_entity`，
-对方卸载（顺带踢掉旧连接）后本地再加载。同样只请求一次。安全性始终由分布式锁保证：路由短暂分歧最多
-让请求失败，不会出现两个节点同时持有同一实体。
+**会话绑定**：重新登录同样采用粘性路由，在持有节点替换旧连接，不卸载或搬迁实体。
+内存实体因此不会在重新绑定时丢失状态，MongoDB 实体也不产生额外落库与重载。
 
 ### 2. router.lua — 消息路由 API
 
@@ -256,7 +256,7 @@ pending 消息的拉取；handler 成功后先保存实体，再确认消息。�
 2. 未命中 → `distributed_lock.try_lock(lock_key, node_name, expired_cb)`；例如锁键 `"entity/role/12345"`、持有者值 `"rolenode1"`，成功返回带 etcd create revision (`fence`) 的句柄
 3. `dbmgr.load(..., handle, { create = auto_create })` 通过一次 Mongo `findAndModify` 原子认领 fencing token 并读取最新文档，旧持有者后续写入必须同时匹配 `_fence` 与 `_version`；文档不存在且类型没开 `auto_create` 时释放锁并返回 `"not found"`。开了 `auto_create` 的类型首次创建文档依赖实体 ID 字段的 **唯一索引** 防止并发创建重复行，业务集合必须配置。停服期间（见下）不再加载新实体，返回 `"node shutting down"`。初始化模块和 handler 后异步处理 pending 消息，启动卸载定时器
 4. 初始化（数据模块 `on_load` + `handler.on_load`）抛错或期间失租时，实体标记 `init_failed` 并走统一卸载流程，`ensure_loaded` 返回失败
-5. 租约失效回调立即隔离实体并断开客户端；旧实体不能重获原锁继续执行；锁竞争返回独立的 `"lock held"` 原因及持锁节点名（`with_entity` / `try_ensure_loaded` 的第三个返回值）
+5. 租约失效回调立即隔离实体并断开客户端；旧实体不能重获原锁继续执行；锁竞争返回独立的 `"lock held"` 原因及持锁节点名（`with_entity` / `ensure_loaded` 的第三个返回值）
 
 **unload(entity_id) 流程：**
 1. 取消闲置卸载与消息重试定时器，标记 `unloading` 并拒绝新请求
@@ -432,13 +432,11 @@ GM 指令会在所有注册该指令的服务上执行，每类型注册一次�
 | `session_idle_timeout` | 60 | 多久没收到上行就断开连接（秒） |
 
 **客户端登录逻辑**（`entity_agent.lua` 的 `CMD.bind_session`）：
-1. `try_ensure_loaded` 在本节点加载 entity；文档不存在返回 `ENTITY_NOT_FOUND`
-2. 实体被其他节点锁定（`"lock held"` + 持锁节点名）时，经 cluster 请求持锁节点执行 `unload_entity`；
-   对方必须先保存再解锁。要不过来返回 `IN_OTHER_NODE`；其余加载失败返回 `LOCK_FAILED`
-3. 对方确认卸载后，在本节点重新加载并认领更高 fencing token
-4. 已有旧连接且会话键不同（同一角色在新连接上重登）时，先 `unbind_kick` 踢掉旧连接
-5. `session.bind(...)` 绑定新连接并重建 `session_io`；网关已断开该连接时返回 `SESSION_CLOSED`
-6. 调用 handler 的 `on_bind_client(entity, session_key)`，返回 `OK, nonce`
+1. 经 `with_entity` 加载或获取实体；不存在返回 `ENTITY_NOT_FOUND`
+2. 持有者在其他节点时，转发为 `bind_session_loaded`，只访问已加载实体，不迁移状态
+3. 已有旧连接且会话键不同时，先 `unbind_kick` 踢掉旧连接
+4. `session.bind(...)` 绑定新连接；网关已断开时返回 `SESSION_CLOSED`
+5. 调用 handler `on_bind_client`，返回 `OK, nonce`；加载或转发失败返回 `LOCK_FAILED`
 
 **客户端续接逻辑**（`CMD.resume_session`）：**绝不加载实体**——续接不验 token、不查库，能触发加载就等于
 开放一个无认证的接口。类型没启用会话层返回 `RESUME_UNAVAILABLE`，实体不在内存里返回 `ENTITY_NOT_FOUND`；
@@ -458,7 +456,7 @@ GM 指令会在所有注册该指令的服务上执行，每类型注册一次�
 - `CMD.__deliver_reliable(entity_id)` — 即时唤醒 pending 队列，从 Mongo 按 seq 拉取，持久化实体状态后再 ack；锁在别的节点时转发
 - `CMD.deliver_reliable_loaded(entity_id)` — 转发入口，只投递给已加载的实体
 - `CMD.activate(entity_id)` — 主动把实体加载进内存（`ensure_loaded`），返回是否成功；供预加载、作用域实体激活使用
-- `CMD.unload_entity(entity_id)` — 强制卸载（供登录交接跨节点调用）
+- `CMD.unload_entity(entity_id)` — 卸载当前持有节点上的实体
 - `CMD.shutdown()` — 停服：拒绝新加载、卸载全部实体，返回剩余数量；卸干净后本服务不再加锁（节点租约由 `node_shutdown` 统一撤销）
 - `CMD.bind_session(entity_id, gate_node, gate_service, fd)` — 登录绑定会话（含重登交接、踢旧连接，见上节），返回 `错误码, nonce`
 - `CMD.resume_session(entity_id, gate_node, gate_service, fd, nonce, recv)` — 断线续接，返回 `错误码, 新 nonce, sent`
@@ -466,7 +464,7 @@ GM 指令会在所有注册该指令的服务上执行，每类型注册一次�
 - `CMD.session_closed(gate_node, fd)` — 网关通知连接断开：在 `with_loaded_entity` 门内确认仍是当前连接后 `session.unbind`，触发 `on_unbind_client`；实体已失效时兜底解绑
 - `CMD.start(conf)` — 初始化：加载数据模块和 sproto 协议、`require` handler、创建 entitymgr、`session.init(entitymgr)`
 
-Handler 通过 `require("entity_handler." .. type_name)` 加载。handler 是游戏层代码，放在 `example/lualib/entity_handler/`，Lua `require` 搜索路径自然优先命中游戏层。
+Handler 通过显式配置的 `handler` require 名称加载。handler 是游戏层代码，放在 `example/lualib/entity_handler/`，Lua `require` 搜索路径自然优先命中游戏层。
 
 ### 7. entity_agentmgr.lua — agent 管理器
 
@@ -484,13 +482,9 @@ Handler 通过 `require("entity_handler." .. type_name)` 加载。handler 是游
 `CMD.shutdown(timeout_sec)`（默认 60）是停服入口：注销服务发现，再并行让各 agent 卸载，
 每秒重试直到卸干净或超时，返回剩余实体数（见「停服」）。
 
-**模块扫描路径解析**：基于 `game_root` + 节点 `start` 名拼接文件系统路径：
-
-```lua
-game_root .. "nodes/" .. start_name .. "/" .. modules_path:gsub("%.", "/")
-```
-
-不依赖 `package.path`（agentmgr 是引擎层服务，package.path 不一定包含游戏层节点目录）。扫描逻辑：遍历目录下所有子目录，含 `init.lua` 或 `request.lua` 的子目录即为模块，记下各自有哪个文件，按名称排序保证确定性顺序。
+**模块扫描路径解析**：`skyext.entity.modules.discover` 按服务实际 `package.path` 查找
+`modules_path` 对应目录，支持节点局部库与游戏公共库。目录不存在则启动失败。
+发现含 `init.lua` 或 `request.lua` 的直接子目录，默认按名称排序，也可通过 `module_order` 显式列全顺序。
 
 ---
 
@@ -667,9 +661,9 @@ mongo_config.entity = {
 | `example/nodes/role/modules/mail/` | 角色邮件模块（init + request） |
 | `example/nodes/role/modules/rank/` | 排行榜上行协议模块（request） |
 | `example/nodes/role/main.lua` | role 节点主程序：对 `role` / `rank` 各起一个 agentmgr |
-| `example/service/login/` | 登录服务（JWT、rid 归属、出生服校验，经 `router.bind_session` / `resume_session` 接会话）；role 节点与独立网关节点共用 |
+| `service/login.lua`、`lualib/skyext/login/` | 通用登录服务（游戏通过 `login_handler.authorize` 提供鉴权，经 `router.bind_session` / `resume_session` 接会话）；role 节点与独立网关节点共用 |
 | `example/service/admin/` | 示例运营命令（发系统邮件等） |
-| `example/nodes/gateway/main.lua` | 独立网关节点主程序（`start = "gateway"`）：只接连接不承载实体 |
+| `example/nodes/gateway/main.lua` | 独立网关节点主程序（`node_entry = "gateway"`）：只接连接不承载实体 |
 | `example/etc/nodes/common.app.lua` | `entity_types`、`mongo_config.entity`、`reliable_msg_max_attempts`、`session_*` 配置 |
 
 实体系统用到的错误码在 `lualib/skyext/errcode.lua`：`ENTITY_NOT_FOUND`(20)、`ENTITY_LOCK_FAILED`(21)、
@@ -699,5 +693,5 @@ mongo_config.entity = {
 6. **分布式锁**：两节点同时 load 同一 entity，仅一个成功
 7. **卸载**：entity 空闲 `unload_delay` 秒后自动卸载，数据已存盘
 8. **常驻与作用域实体**：`rank` 在 HRW 目标节点自动预加载，持有节点停服后下一轮（3 秒）被另一节点接管
-9. **客户端重连**：客户端断线后重连到另一个网关，经 `bind_session` 完成登录交接，或在 `unload_delay` 窗口内经 `resume_session` 续接并收到重放的下行包
+9. **客户端重连**：客户端断线后重连到另一个网关，经 `bind_session` 在持有节点绑定新连接，或在 `unload_delay` 窗口内经 `resume_session` 续接并收到重放的下行包
 10. **独立网关转发**：客户端连独立网关节点（`gate1`，端口 7052），登录经 `router.bind_session` 绑到实体所在 role 节点，上行/下行经网关跨节点转发（`logs/robot.log` 三个 robot 分别连 7012/7022/7052 全部跑通 login→bag→mail→rank）

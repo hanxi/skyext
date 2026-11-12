@@ -47,7 +47,7 @@ jobs:
         apt-get install -y --no-install-recommends \
           build-essential make pkg-config autoconf automake libtool \
           git curl ca-certificates unzip \
-          libreadline-dev libedit-dev libssl-dev \
+          libreadline-dev libedit-dev libssl-dev libicu-dev \
           lcov
 
     - name: Update CA certificates
@@ -172,7 +172,20 @@ jobs:
         bunx tsc --noEmit
         bun test
 
-    - name: Start example servers for TypeScript SDK E2E
+    - name: Install .NET SDK
+      uses: actions/setup-dotnet@v5
+      with:
+        dotnet-version: '10.0.x'
+
+    - name: C# SDK build and protocol/session tests
+      run: |
+        ./bin/lua sdk/csharp/Tests~/vectors.lua
+        git diff --exit-code -- sdk/csharp/Tests~/Fixtures
+        dotnet run --project sdk/csharp/Tests~/Skyext.Client.Tests.csproj
+        dotnet format whitespace sdk/csharp/Skyext.Client.csproj --no-restore --verify-no-changes
+        dotnet format whitespace sdk/csharp/Tests~/Skyext.Client.Tests.csproj --no-restore --verify-no-changes
+
+    - name: Start example servers for SDK E2E
       # 容器 job 不声明 shell 时用 sh（dash）：/dev/tcp 探测永远失败、
       # ${var//x/y} 直接 Bad substitution。必须显式 bash
       shell: bash
@@ -237,6 +250,11 @@ jobs:
       run: |
         cd sdk/ts
         bun test test/e2e
+
+    - name: C# SDK E2E (TCP and WebSocket)
+      run: |
+        dotnet run --no-build --project sdk/csharp/Tests~/Skyext.Client.Tests.csproj -- --e2e http://127.0.0.1:8080
+        dotnet run --no-build --project sdk/csharp/Tests~/Skyext.Client.Tests.csproj -- --e2e http://127.0.0.1:8080 ws
 
     - name: Stop example servers
       if: always()

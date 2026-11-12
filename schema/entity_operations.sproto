@@ -1,0 +1,17 @@
+.entity_operations {
+    receipts 0 : *entity_operation_receipt(key)
+    outbox 1 : *entity_operation_message(key)
+    pending_count 2 : integer
+}
+.entity_operation_receipt {
+    key 0 : string
+    result 1 : string
+    input 2 : string
+}
+.entity_operation_message {
+    key 0 : string
+    target_type 1 : string
+    target_id 2 : integer
+    cmd 3 : string
+    payload 4 : string
+}

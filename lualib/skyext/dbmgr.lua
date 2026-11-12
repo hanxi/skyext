@@ -206,6 +206,8 @@ local function claim_with_fence(coll_obj, key, unique_id, initial, fence, create
     return nil, "fence claim failed", last_err
 end
 
+local pending_writes = setmetatable({}, { __mode = "k" })
+
 local function save_doc(coll_obj, key, unique_id, doc, handle)
     if not lease_valid(handle) then
         log.error("refusing save without lease", "key", key, "unique_id", unique_id)
@@ -215,19 +217,49 @@ local function save_doc(coll_obj, key, unique_id, doc, handle)
         return true
     end
 
-    local old_version = assert(doc._version, "document has no _version")
-    local is_dirty, update, revision = orm.snapshot_mongo(doc)
-    if not is_dirty then
-        orm.ack_mongo(doc, revision, old_version)
-        return true
+    local pending = pending_writes[doc]
+    if pending then
+        -- 响应丢失时先确认同一次写入；不能用新草稿覆盖尚未确认的快照。
+        local called, saved = pcall(coll_obj.find_one, coll_obj, {
+            [key] = unique_id,
+            _write_id = pending.token,
+        })
+        if not called then
+            return false
+        end
+        if saved and saved._version == pending.version + 1 and (not handle or saved._fence == handle.fence) then
+            if not lease_valid(handle) then
+                return false
+            end
+            orm.ack_mongo(doc, pending.revision, pending.version + 1)
+            pending_writes[doc] = nil
+            return save_doc(coll_obj, key, unique_id, doc, handle)
+        end
+    else
+        local version = assert(doc._version, "document has no _version")
+        local is_dirty, update, revision = orm.snapshot_mongo(doc)
+        if not is_dirty then
+            orm.ack_mongo(doc, revision, version)
+            return true
+        end
+        local crypt = require "skynet.crypt"
+        pending = {
+            version = version,
+            revision = revision,
+            update = update,
+            token = crypt.hexencode(crypt.randomkey() .. crypt.randomkey()),
+        }
+        update["$set"] = update["$set"] or {}
+        update["$set"]._version = version + 1
+        update["$set"]._write_id = pending.token
+        pending_writes[doc] = pending
     end
 
+    local old_version, update, revision = pending.version, pending.update, pending.revision
     local query = { [key] = unique_id, _version = old_version }
     if handle then
         query._fence = handle.fence
     end
-    update["$set"] = update["$set"] or {}
-    update["$set"]._version = old_version + 1
     local called, ok, err, ret = pcall(coll_obj.safe_update, coll_obj, query, update, false)
     if not called or not ok or type(ret) ~= "table" or ret.n ~= 1 or ret.nModified ~= 1 or ret.upserted then
         log.error("save failed", "query", query, "update", update, "reply", ret, "error", called and err or ok)
@@ -239,6 +271,7 @@ local function save_doc(coll_obj, key, unique_id, doc, handle)
         return false
     end
     orm.ack_mongo(doc, revision, old_version + 1)
+    pending_writes[doc] = nil
     log.info("save success", "query", query, "version", old_version + 1)
     return true
 end

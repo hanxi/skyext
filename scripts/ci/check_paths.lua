@@ -7,10 +7,9 @@
    同名 foo.lua 就会把它顶掉——不报错，行为诡异。引擎自己的模块一律走
    skyext.* / orm.* 命名空间。
 
-2. 节点目录名与服务名撞车
-   luaservice 里有 nodes/?/main.lua 这条通配，任何「服务名 == 节点目录名」的
-   newservice 都会解析到那个节点的主程序。典型事故：节点叫 gate，clusterd 监听时
-   newservice("gate") 起的是网关节点的 main。
+2. 节点入口通配符
+   节点统一通过 node_main 显式加载。禁止把 nodes/?/main.lua 加回 luaservice，
+   节点目录名可以与服务名相同，不影响 newservice 的解析。
 
 用法：lua scripts/ci/check_paths.lua [repo_root]
 ]]
@@ -201,55 +200,20 @@ local function check_bare_requires()
 end
 
 -------------------------------------------------------------------
--- 检查二：节点目录名撞服务名
+-- 检查二：禁止隐式节点入口
 -------------------------------------------------------------------
-local function service_names()
-    local names = {}
-    local function add_dir(dir)
-        for _, entry in ipairs(popen_lines(string.format("ls -1 %q 2>/dev/null", dir))) do
-            if entry:match("%.lua$") then
-                names[basename(entry, "%.lua")] = dir
-            elseif exists(dir .. "/" .. entry .. "/main.lua") then
-                names[entry] = dir
-            end
-        end
-    end
-    add_dir(root .. "/service")
-    add_dir(root .. "/skynet/service")
-    for _, dir in
-        ipairs(popen_lines(string.format("find %q -name nodes -type d -not -path '*/skynet/*' 2>/dev/null", root)))
-    do
-        add_dir(dir:gsub("/nodes$", "/service"))
-    end
-    return names
-end
-
-local function check_node_name_collisions()
-    local services = service_names()
-    for _, nodes_dir in
-        ipairs(popen_lines(string.format("find %q -name nodes -type d -not -path '*/skynet/*' 2>/dev/null", root)))
-    do
-        for _, node in ipairs(popen_lines(string.format("ls -1 %q 2>/dev/null", nodes_dir))) do
-            if exists(nodes_dir .. "/" .. node .. "/main.lua") and services[node] then
-                report(
-                    nodes_dir .. "/" .. node,
-                    1,
-                    string.format(
-                        "node directory name collides with service %s/%s.lua; "
-                            .. "luaservice has a nodes/?/main.lua wildcard, so newservice(%q) "
-                            .. "would launch this node's main instead",
-                        services[node],
-                        node,
-                        node
-                    )
-                )
+local function check_node_entry_paths()
+    for _, path in ipairs(popen_lines(string.format("find %q/example/etc -name '*.conf.lua' 2>/dev/null", root))) do
+        for _, entry in ipairs(iter_code_lines(path)) do
+            if entry.code:find("nodes/?/main.lua", 1, true) then
+                report(path, entry.n, "node entries must be loaded by node_main, not a service wildcard")
             end
         end
     end
 end
 
 check_bare_requires()
-check_node_name_collisions()
+check_node_entry_paths()
 
 if #violations > 0 then
     io.stderr:write("search path check failed:\n")

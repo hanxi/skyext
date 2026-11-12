@@ -9,7 +9,7 @@ local function usage()
   ./bin/skyext schema accept [--force] 把当前 schema 记为新基线（不兼容时需要 --force）
   ./bin/skyext schema retired [结构名] 列出删过、不能再用的名字
 
-基线是 example/schema/schema.lock.lua，跟着改动一起提交，评审时能直接看到 schema 变了什么。
+基线是当前游戏的 schema/schema.lock.lua，跟着改动一起提交，评审时能直接看到 schema 变了什么。
 check 和 accept 都要求先执行 ./bin/skyext generate schema。]])
 end
 

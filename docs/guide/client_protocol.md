@@ -2,7 +2,7 @@
 
 这份文档是写给**客户端 SDK 作者**的：按它实现，客户端就能连上 skyext、在断网后把会话接回来，而不丢请求、不重复扣费。
 
-服务端这一侧怎么配、怎么跑见[登录流程](login.md)，设计背景在 `docs/archive/session_resume.md`。官方 SDK 位于 `sdk/lua/`（`skyext.client.session`，robot 在用）和 `sdk/ts/`（TypeScript，浏览器/小程序）；协议语义的回归测试是 `sdk/lua/skyext/client/session.test.lua` 和 `sdk/ts/src/session.test.ts`。**新平台的 SDK 请照这份文档实现，不要逐行翻译现有实现**——Lua 实现里混了 skynet 协程的细节，那些是 Lua 侧的事。
+服务端这一侧怎么配、怎么跑见[登录流程](login.md)，设计背景在 `docs/archive/session_resume.md`。官方 SDK 位于 `sdk/lua/`（`skyext.client.session`，robot 在用）、`sdk/ts/`（TypeScript，浏览器/小程序）和 `sdk/csharp/`（C# / Unity）；协议语义的回归测试是 `sdk/lua/skyext/client/session.test.lua` 和 `sdk/ts/src/session.test.ts`。**新平台的 SDK 请照这份文档实现，不要逐行翻译现有实现**——Lua 实现里混了 skynet 协程的细节，那些是 Lua 侧的事。
 
 ## 1. 传输
 
@@ -33,7 +33,7 @@
 
 ## 2. 包格式
 
-sproto。`example/proto/base.sproto` 定义了包头：
+sproto。`proto/base.sproto` 定义了包头：
 
 ```sproto
 .package {
@@ -62,7 +62,7 @@ sproto。`example/proto/base.sproto` 定义了包头：
 
 服务端有一道网：缓存项记了协议名，命中时核对，对不上回 `REQUEST_CONFLICT`（26）。但它只能在协议名不同的时候发现问题，重置后第一个请求恰好撞上同名的旧请求时拦不住。**别依赖它，它是用来让你在测试期就看见这个 bug 的。**
 
-完整登录（`login.login`）会在服务端重建会话、清空缓存，那时重置与否都正确。既然如此，一直自增最省事。request id 是 64 位整数，不存在溢出。
+完整登录（`login.login`）会在服务端重建会话、清空缓存；下行接收计数应在发起完整登录之前清零，不能在收到成功响应后清零，否则会抹掉提前到达的推送。既然如此，一直自增最省事。request id 使用 64 位整数；达到上限之前应结束会话，不能回绕。
 
 ### 义务二：数收到的下行包
 
@@ -82,7 +82,7 @@ sproto。`example/proto/base.sproto` 定义了包头：
 - `login.resume` 的响应
 - `login.ping` 的响应
 
-官方 SDK 的这份名单在 `sdk/lua/skyext/client/session.lua` 和 `sdk/ts/src/session.ts` 的 `UNCOUNTED_RESPONSE`，两个实现必须一致。服务端 `lualib/skyext/entity/session.lua` 里的同名表只有 `login.resume` 和 `login.ping` 两条：`login.login` 的响应由登录服务在会话建立之前发出，根本不经过会话层的计数收口，不需要列进去。
+官方 SDK 的这份名单在 `sdk/lua/skyext/client/session.lua` 和 `sdk/ts/src/session.ts` 的 `UNCOUNTED_RESPONSE`，三个实现必须一致。服务端 `lualib/skyext/entity/session.lua` 里的同名表只有 `login.resume` 和 `login.ping` 两条：`login.login` 的响应由登录服务在会话建立之前发出，根本不经过会话层的计数收口，不需要列进去。
 
 为什么是这三个：`resume` 的响应如果计数，客户端会在收到重放的旧包之前先把计数加一，下一次自校验立刻失配；`ping` 的响应如果计数，「已发出多少包」就得回答「包括我自己吗」，是现成的差一错误；`login` 发生在会话还不存在的时候。
 
@@ -110,7 +110,7 @@ sproto。`example/proto/base.sproto` 定义了包头：
 
 ## 4. 协议
 
-三条协议都在 `example/proto/login.sproto`。
+三条协议都在 `proto/login.sproto`。
 
 ### login.login（100）
 

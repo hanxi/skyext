@@ -30,7 +30,7 @@ local function package_framework(ctx, args)
     local platform = assert(args[2], "用法: package framework <platform>")
     assert(platform:match("^[%w][%w_-]*$") and not args[3], "invalid framework platform")
     local fs = ctx.fs
-    local entries = fs.walk(ctx.root, function(relative)
+    local entries = fs.walk(ctx.engine, function(relative)
         local name = relative:match("[^/]+$")
         if
             name:match("^%.git")
@@ -51,11 +51,20 @@ local function package_framework(ctx, args)
         if relative == "example/dist" or relative == "example/skyext.zip" or relative == "3rd/sprotodump" then
             return false
         end
+        if
+            relative:match("^sdk/csharp/.*[/]bin$")
+            or relative:match("^sdk/csharp/.*[/]obj$")
+            or relative == "sdk/csharp/bin"
+            or relative == "sdk/csharp/obj"
+            or relative == "sdk/csharp/Build~"
+        then
+            return false
+        end
         return true
     end)
-    local output = fs.join(ctx.root, "release-assets", "skyext-" .. platform .. ".zip")
+    local output = fs.join(ctx.engine, "release-assets", "skyext-" .. platform .. ".zip")
     publish(fs, output, entries, function(temp)
-        local stage = fs.temporary_dir(fs.join(ctx.root, "release-assets"))
+        local stage = fs.temporary_dir(fs.join(ctx.engine, "release-assets"))
         local prepared, err = xpcall(function()
             for _, item in ipairs(entries) do
                 local dest = fs.join(stage, item.relative)
@@ -93,155 +102,134 @@ end
 local function package_game(ctx, args)
     assert(#args == 1, "用法: package game")
     local fs = ctx.fs
-    local root, game = ctx.root, ctx.game
+    local project = require "scripts.lib.project"
+    local engine_prefix =
+        assert(project.relative(ctx.root, ctx.engine), "package game requires the framework inside the project")
+    local game_prefix = assert(project.relative(ctx.root, ctx.game), "game directory must be inside the project")
     local temp = fs.temporary_dir()
     local manifest = {}
     local next_file = 0
+    local function prefixed(prefix, relative)
+        return prefix == "" and relative or prefix .. "/" .. relative
+    end
     local function add(relative, source, mode)
         manifest[relative] = { relative = relative, path = source, mode = mode }
     end
-    local function add_tree(directory, relative, accept)
-        if fs.mode(directory) ~= "directory" then
-            return
-        end
-        add(relative, directory, "directory")
-        for _, item in ipairs(fs.walk(directory, accept)) do
-            add(relative .. "/" .. item.relative, item.path, item.mode)
-        end
-    end
-    local function add_compiled(relative, source)
+    local function compiled(relative, source)
         local input = fs.read(source)
         if input:sub(1, 4) == "\27Lua" then
             add(relative, source, "file")
             return
         end
-        local chunk = assert(loadfile(source, "t"))
         next_file = next_file + 1
         local dest = fs.join(temp, tostring(next_file) .. ".luac")
-        fs.write(dest, string.dump(chunk))
+        fs.write(dest, string.dump(assert(load(input, "@" .. relative, "t"))))
         add(relative, dest, "file")
     end
+    local function accept(relative)
+        local name = relative:match("[^/]+$")
+        return not name:match("^%.")
+            and not name:match("%.test$")
+            and not name:match("%.test%.lua$")
+            and name ~= "node_modules"
+            and name ~= "coverage"
+            and name ~= "logs"
+            and name ~= "dist"
+            and name ~= "release-assets"
+            and name ~= "build-output"
+            and name ~= "skyext.zip"
+            and not name:match("^skyext%.zip%.tmp%-")
+    end
+    local function tree(source, prefix, filter, keep_source)
+        if fs.mode(source) ~= "directory" then
+            return
+        end
+        if prefix ~= "" then
+            add(prefix, source, "directory")
+        end
+        for _, item in
+            ipairs(fs.walk(source, function(relative)
+                return accept(relative) and (not filter or filter(relative))
+            end))
+        do
+            local relative = prefixed(prefix, item.relative)
+            if
+                item.mode == "file"
+                and relative:match("%.lua$")
+                and not (keep_source and keep_source(item.relative))
+            then
+                compiled(relative, item.path)
+            else
+                add(relative, item.path, item.mode)
+            end
+        end
+    end
     local ok, err = xpcall(function()
-        for _, item in
-            ipairs(fs.walk(root, function(relative)
-                local first = relative:match("^[^/]+")
-                local name = relative:match("[^/]+$")
-                if name == "node_modules" then
-                    -- sdk/ts 的依赖树：部署包不需要，且 .bin 里有跨目录符号链接
-                    return false
-                end
-                return first ~= "3rd"
-                    and first ~= "example"
-                    and first ~= "skynet"
-                    and first ~= ".git"
-                    and first ~= ".github"
-                    and first ~= ".claude"
-                    and first ~= "coverage"
-                    and first ~= "logs"
-                    and first ~= "release-assets"
-                    and first ~= "build-output"
-            end))
-        do
-            if item.mode == "file" then
-                if item.relative:match("%.so$") then
-                    add(item.relative, item.path, "file")
-                elseif item.relative:match("%.lua$") and not item.relative:match("%.test%.lua$") then
-                    add_compiled(item.relative, item.path)
-                end
-            end
-        end
-        for _, item in
-            ipairs(fs.walk(game, function(relative)
-                local first = relative:match("^[^/]+")
-                if first == "dist" or first == "3rd" or relative == "skyext.zip" then
-                    return false
-                end
-                -- 本地联调用的配套仓库（OAuth 服务 / 浏览器客户端），不进游戏部署包
-                local tool = relative:match("^tools/([^/]+)")
-                if tool == "gamepass" or tool == "phaser-game" then
-                    return false
-                end
-                for _, volume in ipairs({
-                    "tools/mongodb/db",
-                    "tools/etcd/etcd1_data",
-                    "tools/etcd/etcd2_data",
-                    "tools/etcd/etcd3_data",
-                }) do
-                    if relative == volume or relative:sub(1, #volume + 1) == volume .. "/" then
-                        return false
-                    end
-                end
-                return true
-            end))
-        do
-            if item.mode == "file" then
-                local relative = "example/" .. item.relative
-                if item.relative:match("%.so$") then
-                    add(relative, item.path, "file")
-                elseif
-                    item.relative:match("%.lua$")
-                    and not item.relative:match("%.test%.lua$")
-                    and not item.relative:match("^etc/%.skytest_.*%.conf%.lua$")
-                then
-                    add_compiled(relative, item.path)
-                end
-            end
-        end
-        for _, directory in ipairs({ "skynet/luaclib", "skynet/cservice" }) do
-            local source = fs.join(root, directory)
-            if fs.mode(source) == "directory" then
-                for _, item in ipairs(fs.walk(source)) do
-                    if item.mode == "file" and item.relative:match("%.so$") then
-                        add(directory .. "/" .. item.relative, item.path, "file")
-                    end
-                end
-            end
-        end
-        local excluded = {
-            -- 本地联调用的配套仓库与浏览器验收脚本，不进游戏部署包（phaser-game 的
-            -- node_modules 里还有跨目录符号链接，fs.walk 遇到会直接断言失败）
-            ["example/tools/gamepass"] = true,
-            ["example/tools/phaser-game"] = true,
-            ["example/tools/browser_e2e.mjs"] = true,
-            ["example/tools/mongodb/db"] = true,
-            ["example/tools/etcd/etcd1_data"] = true,
-            ["example/tools/etcd/etcd2_data"] = true,
-            ["example/tools/etcd/etcd3_data"] = true,
-        }
+        -- 只收运行时目录，避免把项目其他仓库和依赖源码打进部署包。
         for _, directory in ipairs({
-            "example/etc",
-            "example/tools",
-            "example/proto",
-            "example/schema",
-            "example/build",
+            "lualib",
+            "service",
+            "scripts",
+            "schema",
+            "proto",
+            "sdk/lua",
+            "public",
             "bin",
             "skynet/lualib",
             "skynet/service",
         }) do
-            add_tree(fs.join(root, directory), directory, function(relative)
-                local path = directory .. "/" .. relative
-                if path:match("%.test%.lua$") or path:match("^example/etc/%.skytest_.*%.conf%.lua$") then
-                    return false
-                end
-                for excluded_path in pairs(excluded) do
-                    if path == excluded_path or path:sub(1, #excluded_path + 1) == excluded_path .. "/" then
-                        return false
-                    end
-                end
-                return true
+            tree(fs.join(ctx.engine, directory), prefixed(engine_prefix, directory), nil, function()
+                return directory == "bin"
             end)
         end
-        local logs = fs.join(root, "logs")
+        for _, directory in ipairs({ "luaclib", "cservice", "skynet/luaclib", "skynet/cservice" }) do
+            tree(fs.join(ctx.engine, directory), prefixed(engine_prefix, directory), function(relative)
+                return fs.mode(fs.join(ctx.engine, directory, relative)) == "directory"
+                    or relative:match("%.so$") ~= nil
+            end)
+        end
+        local excluded = {
+            "tools/gamepass",
+            "tools/phaser-game",
+            "tools/browser_e2e.mjs",
+            "tools/mongodb/db",
+            "tools/etcd/etcd1_data",
+            "tools/etcd/etcd2_data",
+            "tools/etcd/etcd3_data",
+        }
+        local function game_filter(relative)
+            if project.relative(ctx.game, ctx.engine) == relative or relative == "3rd" then
+                return false
+            end
+            for _, path in ipairs(excluded) do
+                if relative == path then
+                    return false
+                end
+            end
+            return true
+        end
+        -- 配置、协议、schema 和生成物保留原文；业务 Lua 编译，其余资源原样保留。
+        local source_directories = { etc = true, tools = true, proto = true, schema = true, build = true }
+        tree(ctx.game, game_prefix, game_filter, function(relative)
+            return source_directories[relative:match("^[^/]+")]
+        end)
+        for _, base in ipairs({ { ctx.root, "" }, { ctx.engine, engine_prefix } }) do
+            for _, name in ipairs({ "README.md", "LICENSE" }) do
+                local source = fs.join(base[1], name)
+                if fs.mode(source) == "file" then
+                    add(prefixed(base[2], name), source, "file")
+                end
+            end
+        end
+        if ctx.project_file then
+            local relative = assert(project.relative(ctx.root, fs.absolute(ctx.project_file)))
+            add(relative, ctx.project_file, "file")
+        end
+        local logs = fs.join(ctx.root, "logs")
         if fs.mode(logs) == "directory" then
             add("logs", logs, "directory")
         end
-        for _, name in ipairs({ "README.md", "LICENSE" }) do
-            local source = fs.join(root, name)
-            if fs.mode(source) == "file" then
-                add(name, source, "file")
-            end
-        end
-        publish(fs, fs.join(game, "skyext.zip"), sorted_manifest(manifest))
+        publish(fs, fs.join(ctx.game, "skyext.zip"), sorted_manifest(manifest))
     end, debug.traceback)
     fs.remove_tree(temp)
     if not ok then
@@ -253,7 +241,7 @@ return function(ctx, _, args)
     local target = args[1]
     if not target or target == "-h" or target == "--help" then
         print([[用法:
-  ./bin/skyext package game                 打包示例游戏部署包 example/skyext.zip
+  ./bin/skyext package game                 打包当前游戏部署包 <game>/skyext.zip
   ./bin/skyext package framework <platform> 打包平台框架发布包 release-assets/skyext-<platform>.zip]])
         return 0
     end

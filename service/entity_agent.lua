@@ -44,21 +44,6 @@ local function self_service_name()
     return types.format_agent_service_name(type_name, agent_index)
 end
 
--- 客户端重新登录时向持锁节点要回实体：对方卸载（顺带踢掉旧连接）后本地再加载。
--- 只要一次：两边成员视图短暂分歧时，无限重试会变成互相抢
-local function request_handoff(entity_id, holder_node)
-    if not holder_node then
-        return false
-    end
-    local called, released = pcall(cluster.call, holder_node, agent_name(entity_id), "unload_entity", entity_id)
-    if not called or not released then
-        log.warn("entity handoff failed", "type", type_name, "id", entity_id, "holder", holder_node)
-        return false
-    end
-    log.info("entity handed off", "type", type_name, "id", entity_id, "holder", holder_node)
-    return true
-end
-
 -- 本地执行失败是因为锁在另一个节点手里时，返回那个节点。
 -- 持锁的是本节点名，说明是上一次进程留下的租约还没过期，转给自己没有意义，只能等它过期
 local function remote_holder(result)
@@ -162,7 +147,7 @@ end
 
 function CMD.__deliver_reliable(entity_id)
     local result, forward_err = sticky(entity_id, function()
-        return entitymgr:deliver_pending(entity_id)
+        return entitymgr.delivery:pending(entity_id)
     end, "deliver_reliable_loaded", table.pack())
     if not result or not result[1] then
         -- 消息已经落库，实体下次加载或投递重试时会补上
@@ -181,7 +166,21 @@ function CMD.__deliver_reliable(entity_id)
 end
 
 function CMD.deliver_reliable_loaded(entity_id)
-    return entitymgr:deliver_pending(entity_id, { loaded_only = true })
+    return entitymgr.delivery:pending(entity_id, { loaded_only = true })
+end
+
+local function flush_operations(entity)
+    return require("skyext.entity.operations").flush(entity)
+end
+
+function CMD.flush_operations(entity_id)
+    return sticky(entity_id, function()
+        return entitymgr:with_entity(entity_id, flush_operations)
+    end, "flush_operations_loaded", table.pack())
+end
+
+function CMD.flush_operations_loaded(entity_id)
+    return entitymgr:with_loaded_entity(entity_id, flush_operations)
 end
 
 -- 主动加载一个实体（常驻实体的预加载用）。返回 true，或 false, reason
@@ -192,6 +191,14 @@ end
 
 function CMD.unload_entity(entity_id)
     return entitymgr:unload(entity_id)
+end
+
+function CMD.create_entity(entity_id, initial)
+    local ok, result, owner = entitymgr:create(entity_id, initial)
+    if not ok then
+        return false, result, owner
+    end
+    return true
 end
 
 -- 停服：不再加载新实体，卸载全部已加载的实体。返回还没卸掉的数量，调用方可以再调一次。
@@ -205,44 +212,45 @@ function CMD.shutdown()
     return remaining
 end
 
--- 把网关上的一个会话绑到实体上（玩家登录）。由登录服务经 router.bind_session 调用。
--- 实体还被别的节点持有着时向它要一次（重新登录的语义：对方卸载并踢掉旧连接）。
--- 返回错误码和下发给客户端的续接凭据
-function CMD.bind_session(entity_id, gate_node, gate_service, fd)
-    local ok, reason, holder_node = entitymgr:try_ensure_loaded(entity_id)
+-- 新会话在实际持有实体的节点绑定，重新登录只替换连接，不搬迁实体状态。
+local function bind_client(entity, gate_node, gate_service, fd)
+    local key = session.key(gate_node, fd)
+    local old = entity.session
+    if old and old.key ~= key then
+        session.unbind_kick(old.key, entity)
+    end
+    local ok, nonce = session.bind(gate_node, gate_service, fd, entity, self_service_name())
     if not ok then
+        return errcode.SESSION_CLOSED
+    end
+    if handler.on_bind_client then
+        handler.on_bind_client(entity, key)
+    end
+    return errcode.OK, nonce
+end
+
+function CMD.bind_session_loaded(entity_id, gate_node, gate_service, fd)
+    return entitymgr:with_loaded_entity(entity_id, function(entity)
+        return bind_client(entity, gate_node, gate_service, fd)
+    end)
+end
+
+-- 返回错误码和下发给客户端的续接凭据。所有存储类型共用粘性路由。
+function CMD.bind_session(entity_id, gate_node, gate_service, fd)
+    local result, err = sticky(entity_id, function()
+        return entitymgr:with_entity(entity_id, function(entity)
+            return bind_client(entity, gate_node, gate_service, fd)
+        end)
+    end, "bind_session_loaded", table.pack(gate_node, gate_service, fd))
+    if not result or not result[1] then
+        local reason = result and result[2] or err
         if reason == "not found" then
             return errcode.ENTITY_NOT_FOUND
         end
-        if reason ~= "lock held" or not holder_node or holder_node == self_node() then
-            return errcode.LOCK_FAILED
-        end
-        if not request_handoff(entity_id, holder_node) then
-            return errcode.IN_OTHER_NODE
-        end
-    end
-
-    local key = session.key(gate_node, fd)
-    local bound, result, nonce = entitymgr:with_entity(entity_id, function(entity)
-        local old = entity.session
-        if old and old.key ~= key then
-            session.unbind_kick(old.key, entity)
-        end
-        local ok_bind, new_nonce = session.bind(gate_node, gate_service, fd, entity, self_service_name())
-        if not ok_bind then
-            -- 排队期间客户端已经断开
-            return errcode.SESSION_CLOSED
-        end
-        if handler.on_bind_client then
-            handler.on_bind_client(entity, key)
-        end
-        return errcode.OK, new_nonce
-    end)
-    if not bound then
-        log.error("bind_session failed", "type", type_name, "id", entity_id, "err", result)
+        log.error("bind_session failed", "type", type_name, "id", entity_id, "err", reason)
         return errcode.LOCK_FAILED
     end
-    return result, nonce
+    return table.unpack(result, 2, result.n)
 end
 
 -- 断线后把一条新连接接回原来的会话。和 bind_session 的区别是**绝不加载实体**：
@@ -305,8 +313,29 @@ function CMD.session_closed(gate_node, fd)
     end
 end
 
+-- 广播仍走实体串行队列与 session.push，保留下行计数和断线重放。
+function CMD.channel_push(members, key, name, args)
+    if not session then
+        return
+    end
+    for _, member in ipairs(members) do
+        skynet.fork(function()
+            local ok, err = pcall(entitymgr.with_loaded_entity, entitymgr, member.id, function(entity)
+                if entity.channels and entity.channels[key] == member.token then
+                    session.push(entity, name, args)
+                end
+            end)
+            if not ok then
+                log.warn("channel push failed", "id", member.id, "err", err)
+            end
+        end)
+    end
+end
+
 function CMD.start(conf)
+    assert(not entitymgr, "entity agent already started")
     local modules_path = conf.modules_path
+    local data_order = {}
 
     -- conf.modules 是 entity_agentmgr 扫磁盘得到的，文件一定存在。
     -- 这里不能吞 require 失败：漏掉一个 request 模块，它的所有协议都不会注册，
@@ -318,6 +347,7 @@ function CMD.start(conf)
             local data_mod = require(mod_path)
             if type(data_mod) == "table" and data_mod.new then
                 g_data_modules[mod.name] = data_mod
+                data_order[#data_order + 1] = mod.name
             end
         end
 
@@ -329,8 +359,9 @@ function CMD.start(conf)
         end
     end
 
-    handler = require("entity_handler." .. type_name)
-    entitymgr = entitymgr_mod.new(type_name, type_config, handler, g_data_modules)
+    handler = require(assert(type_config.handler, "entity type needs a handler: " .. type_name))
+    assert(type(handler) == "table" and type(handler.handlers) == "table", "entity handler needs a handlers table")
+    entitymgr = entitymgr_mod.new(type_name, type_config, handler, g_data_modules, data_order)
 
     if session then
         -- 心跳这类传输层协议也注册成 "login.*"：会话绑定之后上行包由网关直接转给实体，

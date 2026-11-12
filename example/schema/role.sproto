@@ -7,6 +7,8 @@
     create_time 6 : integer
     last_login_time 7 : integer
     modules 8 : role_modules # 模块列表
+    operations 9 : entity_operations # 框架可靠业务操作日志
+    coins 10 : integer # 可靠操作示例中的余额
 }
 
 .role_modules {

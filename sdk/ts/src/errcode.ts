@@ -10,6 +10,7 @@ export const ErrCode = {
     DB_ERROR: 6,
     PARAM_ERROR: 10,
     AUTH_FAILED: 11,
+    PROTO_CHECKSUM: 12,
 
     // Entity 系统
     ENTITY_NOT_FOUND: 20,

@@ -10,7 +10,7 @@ local function usage()
   --cov-c          收集 C 覆盖率（需 Linux/GCC 插桩构建及 lcov）
   --timeout SECS   每个文件的超时秒数（默认 120）
   --conf FILE      自定义 skynet 配置
-默认扫描 lualib/、service/、example/、sdk/。]])
+默认扫描当前游戏和工程 tests/；框架内扫描 lualib/、service/、example/、sdk/、scripts/。]])
 end
 
 local function parse(args)
@@ -46,11 +46,18 @@ local function discover(ctx, options)
     local fs = ctx.fs
     local targets = options.targets
     if #targets == 0 then
-        targets = { "lualib", "service", "example", "sdk" }
+        if ctx.project_file then
+            targets = { ctx.game }
+            if fs.mode(fs.join(ctx.root, "tests")) == "directory" then
+                targets[#targets + 1] = "tests"
+            end
+        else
+            targets = { "lualib", "service", "example", "sdk", "scripts" }
+        end
     end
     local found = {}
     for _, target in ipairs(targets) do
-        local path = fs.mode(target) and fs.absolute(target) or fs.join(ctx.root, target)
+        local path = fs.join(ctx.root, target)
         local mode = fs.mode(path)
         if mode == "file" then
             found[path] = true
@@ -99,8 +106,8 @@ local function temp_config(ctx)
         path,
         string.format(
             [[root = %q
-skyext_root = root
-game_root = root .. "example/"
+skyext_root = %q
+game_root = %q
 start = "skytest_runner"
 app_config_loaded = "true"
 include "paths.conf.lua"
@@ -110,7 +117,9 @@ bootstrap = "snlua bootstrap"
 logservice = "snlua"
 logger = "logger"
 ]],
-            root
+            root,
+            ctx.engine:gsub("\\", "/") .. "/",
+            ctx.game:gsub("\\", "/") .. "/"
         )
     )
     return path
@@ -164,13 +173,13 @@ end
 
 local function c_coverage_start(ctx, dir, run_dir)
     ctx.fs.mkdir(dir)
-    run_lcov(ctx, { "lcov", "--zerocounters", "--directory", ctx.root })
+    run_lcov(ctx, { "lcov", "--zerocounters", "--directory", ctx.engine })
     run_lcov(ctx, {
         "lcov",
         "--capture",
         "--initial",
         "--directory",
-        ctx.root,
+        ctx.engine,
         "--output-file",
         ctx.fs.join(run_dir, "initial.info"),
     })
@@ -270,17 +279,17 @@ local function c_coverage(ctx, dir, run_dir)
     local fs = ctx.fs
     local clean = fs.join(dir, "c_coverage.info")
     local traces = { fs.join(run_dir, "initial.info") }
-    local dirs = c_gcda_dirs(fs, ctx.root, fs.join(run_dir, "gcov"))
+    local dirs = c_gcda_dirs(fs, ctx.engine, fs.join(run_dir, "gcov"))
     for index, source in ipairs(dirs) do
-        if source ~= ctx.root then
-            c_mirror_gcno(fs, ctx.root, source)
+        if source ~= ctx.engine then
+            c_mirror_gcno(fs, ctx.engine, source)
         end
         local output = fs.join(run_dir, string.format("capture%03d.info", index))
         if c_capture(ctx, source, output) then
             traces[#traces + 1] = output
         end
     end
-    local merged = lcov.merge(traces, c_source_filter(ctx.root))
+    local merged = lcov.merge(traces, c_source_filter(ctx.engine))
     local files, total, hit = lcov.stats(merged)
     assert(total > 0 and hit > 0, "no C coverage data; rebuild with make build C_COVERAGE=1")
     lcov.write(clean, merged)
@@ -318,19 +327,17 @@ return function(ctx, _, args)
         return 0
     end
     local fs = ctx.fs
-    local binary = fs.join(ctx.root, "bin", package.config:sub(1, 1) == "\\" and "skynet.exe" or "skynet")
+    local binary = fs.join(ctx.engine, "bin", package.config:sub(1, 1) == "\\" and "skynet.exe" or "skynet")
     assert(fs.mode(binary) == "file", "未构建 skynet，请先执行 make build")
 
     local config = options.conf
     local created_config
     if config then
-        config = fs.mode(config) == "file" and fs.absolute(config) or fs.join(ctx.root, config)
+        config = fs.join(ctx.root, config)
         assert(fs.mode(config) == "file", "config not found: " .. config)
     else
         config = temp_config(ctx)
         created_config = config
-        local name = config:match("[^/\\]+$")
-        config = fs.join("example", "etc", name)
     end
 
     local cov_dir = fs.join(ctx.root, os.getenv("SKYTEST_COV_OUTPUT_DIR") or "coverage")
@@ -347,13 +354,26 @@ return function(ctx, _, args)
         local failed_files = {}
         for index, file in ipairs(files) do
             print("▶ " .. file)
-            local env = { SKYTEST_FILE = file }
+            local env = {
+                SKYTEST_FILE = file,
+                SKYTEST_ROOT = ctx.root,
+                SKYTEST_ENGINE_ROOT = ctx.engine,
+                SKYTEST_GAME_ROOT = ctx.game,
+            }
             if options.cov then
                 env.SKYTEST_COV = "1"
                 env.SKYTEST_COV_OUTPUT_DIR = run_dir
-                env.SKYTEST_COV_SOURCE_DIRS = os.getenv("SKYTEST_COV_SOURCE_DIRS") or "lualib/,service/,example/lualib/"
+                local source_dirs = "lualib/,service/,example/lualib/"
+                local exclude = "skynet/,.test.lua,.test/,example/build/"
+                if ctx.project_file then
+                    local relative = require("scripts.lib.project").relative(ctx.root, ctx.game)
+                    local prefix = relative == "" and "" or relative .. "/"
+                    source_dirs = prefix .. "lualib/," .. prefix .. "nodes/," .. prefix .. "service/"
+                    exclude = ".test.lua,.test/," .. prefix .. "build/"
+                end
+                env.SKYTEST_COV_SOURCE_DIRS = os.getenv("SKYTEST_COV_SOURCE_DIRS") or source_dirs
                 -- `.test/` 是夹具目录约定（如 process.test/），里面是被测数据不是产品代码
-                env.SKYTEST_COV_EXCLUDE = os.getenv("SKYTEST_COV_EXCLUDE") or "skynet/,.test.lua,.test/,example/build/"
+                env.SKYTEST_COV_EXCLUDE = os.getenv("SKYTEST_COV_EXCLUDE") or exclude
             end
             if options.cov_c then
                 -- 每个测试进程写入独立的 gcov 数据树，避免 .gcda 并发合并损坏

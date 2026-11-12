@@ -1,7 +1,7 @@
 local skynet = require "skynet"
 local http_server = require "skyext.http_server"
 local config = require "skyext.config"
-local launcher = require "launcher"
+local launcher = require "skyext.launcher"
 local log = require "skyext.log"
 
 local function launcher_accountnode()
@@ -18,7 +18,7 @@ end
 
 skynet.start(function()
     log.info("account start begin")
-    launcher.launcher_node()
+    launcher.node()
     launcher_accountnode()
     log.info("account start finished")
     skynet.exit()

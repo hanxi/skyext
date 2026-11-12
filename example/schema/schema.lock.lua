@@ -23,6 +23,49 @@ return {
                 type = "integer",
             },
         },
+        entity_operation_message = {
+            cmd = {
+                type = "string",
+            },
+            key = {
+                type = "string",
+            },
+            payload = {
+                type = "string",
+            },
+            target_id = {
+                type = "integer",
+            },
+            target_type = {
+                type = "string",
+            },
+        },
+        entity_operation_receipt = {
+            input = {
+                type = "string",
+            },
+            key = {
+                type = "string",
+            },
+            result = {
+                type = "string",
+            },
+        },
+        entity_operations = {
+            outbox = {
+                key = "string",
+                type = "map",
+                value = "entity_operation_message",
+            },
+            pending_count = {
+                type = "integer",
+            },
+            receipts = {
+                key = "string",
+                type = "map",
+                value = "entity_operation_receipt",
+            },
+        },
         mail = {
             attach = {
                 item = "mail_attach",
@@ -105,6 +148,9 @@ return {
             account = {
                 type = "string",
             },
+            coins = {
+                type = "integer",
+            },
             create_time = {
                 type = "integer",
             },
@@ -116,6 +162,9 @@ return {
             },
             name = {
                 type = "string",
+            },
+            operations = {
+                type = "entity_operations",
             },
             rid = {
                 type = "integer",
