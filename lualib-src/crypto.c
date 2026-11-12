@@ -97,6 +97,19 @@ static int lb64urldecode(lua_State *L) {
 }
 
 static int
+lsha256(lua_State *L) {
+    size_t len;
+    const char *input = luaL_checklstring(L, 1, &len);
+    unsigned char out[EVP_MAX_MD_SIZE];
+    unsigned int out_len = 0;
+    if (EVP_Digest(input, len, out, &out_len, EVP_sha256(), NULL) != 1) {
+        return luaL_error(L, "SHA256 failed");
+    }
+    lua_pushlstring(L, (const char *)out, out_len);
+    return 1;
+}
+
+static int
 lhmac_sha256(lua_State *L) {
     size_t key_len = 0;
     const char* key = luaL_checklstring(L, 1, &key_len);
@@ -438,6 +451,7 @@ luaopen_crypto(lua_State* L) {
     OPENSSL_init_crypto(OPENSSL_INIT_NO_ATEXIT, NULL);
 
     luaL_Reg l[] = {
+        {"sha256", lsha256},
         {"hmac_sha256", lhmac_sha256},
         {"hmac_sha512", lhmac_sha512},
         {"base64urlencode", lb64urlencode},

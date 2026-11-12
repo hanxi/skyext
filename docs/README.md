@@ -22,6 +22,7 @@ skyext 是基于 [skynet](https://github.com/cloudwu/skynet) 的分布式游戏�
 | [HTTP 服务端](guide/http_server.md) | 命名实例、连接与超时上限、路由注册 |
 | [指标采集与导出](guide/metrics.md) | counter/gauge/histogram 原语、Prometheus 抓取端点与内置指标 |
 | [改 ORM schema](guide/orm_schema_change.md) | 运行期如何容忍字段增删、基线墓碑与不兼容改动的拦截 |
+| [加密辅助](guide/crypto.md) | SHA-256、HMAC、Base64URL、随机字节和恒定时间比较 |
 
 仓库另保存[实体系统设计](https://github.com/hanxi/skyext/blob/main/docs/design/entity_system.md)、[skytest 设计](https://github.com/hanxi/skyext/blob/main/docs/design/skytest.md)、[性能采样设计](https://github.com/hanxi/skyext/blob/main/docs/design/profiler.md)、[管理后台规划](https://github.com/hanxi/skyext/blob/main/docs/plan/admin_panel.md)和[架构重构规划](https://github.com/hanxi/skyext/blob/main/docs/plan/architecture_refactor.md)；已落地的规划与设计记录移入[归档](https://github.com/hanxi/skyext/blob/main/docs/archive/README.md)。`design/`、`plan/`、`archive/` **不会部署到在线文档站**；这些链接指向 GitHub 源文件，规划文档不代表功能已实现，归档文档描述的是写作当时的状态。
 
