@@ -20,15 +20,19 @@ end
 
 return function(ctx, _, args)
     if not args[1] or args[1] == "-h" or args[1] == "--help" then
-        print("用法: ./bin/skyext generate <proto|schema>")
+        print("用法: ./bin/skyext generate <proto|schema|client csharp>")
         return 0
     end
     local kind = args[1]
+    if kind == "client" then
+        assert(args[2] == "csharp" and not args[3], "usage: generate client csharp")
+        return require("scripts.lib.client_csharp")(ctx)
+    end
     if (kind == "proto" or kind == "schema") and (args[2] == "-h" or args[2] == "--help") and not args[3] then
         print("用法: ./bin/skyext generate " .. kind)
         return 0
     end
-    assert((kind == "proto" or kind == "schema") and not args[2], "用法: generate <proto|schema>")
+    assert((kind == "proto" or kind == "schema") and not args[2], "用法: generate <proto|schema|client csharp>")
     local fs = ctx.fs
     local parser = fs.join(ctx.engine, "3rd/sprotodump")
     assert(

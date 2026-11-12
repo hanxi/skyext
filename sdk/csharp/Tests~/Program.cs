@@ -6,6 +6,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Skyext.Client;
+using Skyext.Generated;
 
 internal static class Program
 {
@@ -44,6 +45,25 @@ internal static class Program
                 await E2e(args[1], args.Length > 2 && args[2] == "ws");
                 return 0;
             }
+            await Test("Generated DTO adapters preserve Lua values and field absence", () =>
+            {
+                var codec = new SprotoCodec(Hex("schema.hex"), "package");
+                var request = codec.Decode(Hex("request.hex"));
+                var dto = T_payload.FromWire(request.Body);
+                Check(dto.id == long.MaxValue && dto.integers[0] == long.MinValue, "DTO int64");
+                Check(dto.raw.SequenceEqual(new byte[] { 0, 128, 255 }), "DTO binary");
+                Check(dto.children[7].name == "seven" && dto.nested.id == -2147483649L, "DTO nested/indexed map");
+                Check(dto.values["alpha"] == long.MaxValue, "DTO key/value map");
+                Check(dto.@fixed == -12.34 && dto.flags.SequenceEqual(new[] { true, false, true }), "DTO decimal/bool array");
+                Check(codec.EncodeRequest("echo", dto.ToWire(), 9007199254740993L).SequenceEqual(Hex("request.hex")), "DTO to Lua bytes");
+                var absent = T_payload.FromWire(new Dictionary<string, object>());
+                Check(!absent.id.HasValue && absent.ToWire().Count == 0, "DTO optional field absence");
+                bool strict = false;
+                try { T_payload.FromWire(new Dictionary<string, object> { ["id"] = 1.5 }); }
+                catch (InvalidCastException) { strict = true; }
+                Check(strict, "DTO rejects floating point integer conversion");
+                return Task.CompletedTask;
+            });
             await Test("Lua wire vectors: int64, binary, Unicode, arrays, maps, fixed decimals", () =>
             {
                 var codec = new SprotoCodec(Hex("schema.hex"), "package");
@@ -60,6 +80,7 @@ internal static class Program
                     ["doubles"] = new[] { -1.25, 0.0, 1.5 },
                     ["flags"] = new[] { true, false, true },
                     ["fixed"] = -12.34,
+                    ["values"] = new Dictionary<object, object> { ["alpha"] = long.MaxValue },
                 };
                 var encoded = codec.EncodeRequest("echo", payload, 9007199254740993L);
                 Check(encoded.SequenceEqual(Hex("request.hex")), "request must match Lua bytes: " + BitConverter.ToString(SprotoCodec.Unpack(encoded)) + " expected " + BitConverter.ToString(SprotoCodec.Unpack(Hex("request.hex"))));

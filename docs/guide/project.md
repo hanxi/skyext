@@ -46,6 +46,7 @@ CLI 从自身位置确定框架目录。默认只检查当前工作目录的 `sk
 # 从游戏工程根目录运行
 ./skyext/bin/skyext generate proto
 ./skyext/bin/skyext generate schema
+./skyext/bin/skyext generate client csharp
 ./skyext/bin/skyext schema check
 ./skyext/bin/skyext serve world1
 ./skyext/bin/skyext test
@@ -123,3 +124,5 @@ entity_types = {
 `package game` 输出 `<game>/skyext.zip`，保持工程内框架目录和游戏目录的相对位置。框架必须放在工程内部；开发时可以使用工程外的框架，但需先将其放入工程再打包。
 
 业务 Lua 编译为当前框架 Lua 版本的字节码；游戏 `etc/`、`tools/`、`proto/`、`schema/`、`build/` 保留原文，其他运行资源也进入部署包。测试文件、夹具目录、临时配置、本地日志、依赖源码与构建缓存不进入游戏部署包。使用与开发目录一致的相对路径配置，解压后从工程根目录启动。`package framework` 则始终打包 CLI 所属框架，产物写入框架的 `release-assets/`。
+
+C# DTO、显式字段映射与 SPB 的生成方式见 [C# 客户端协议生成](client_csharp_generation.md)。

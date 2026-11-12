@@ -29,7 +29,7 @@ local function usage()
 
   test [--cov] [--cov-c] [--match TEXT] [--timeout SECS] [targets...]
   serve <node|config>                  启动服务节点
-  generate <proto|schema>              生成协议或 ORM schema（schema 需要 stylua）
+  generate <proto|schema|client csharp>              生成协议或 ORM schema（schema 需要 stylua）
   package game                         打包当前游戏部署包 <game>/skyext.zip
   package framework <platform>         打包平台框架发布包 release-assets/skyext-<platform>.zip
   hotfix refresh <dir>                 刷新热更包（<dir> 相对工程根目录，如 example/hotfix/xxx）

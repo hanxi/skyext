@@ -161,6 +161,14 @@ ping 1 { request ping response ping }
         t.expect(fs.mode(fs.join(game, "build/proto/sproto.spb"))).to.equal("file")
     end)
 
+    t.it("generates C# adapters and the identical server SPB", function()
+        t.expect(cli({ "--project", temporary, "generate", "client", "csharp" })).to.equal(0)
+        t.expect(fs.read(fs.join(game, "build/client/csharp/sproto.spb"))).to
+            .equal(fs.read(fs.join(game, "build/proto/sproto.spb")))
+        local code = fs.read(fs.join(game, "build/client/csharp/Protocol.g.cs"))
+        t.expect(code:find("namespace Skyext.Generated", 1, true) ~= nil).to.equal(true)
+    end)
+
     t.it("generates and checks a project-specific schema", function()
         fs.write(fs.join(game, "schema/sample.sproto"), ".sample { id 0 : integer value 1 : string }\n")
         t.expect(cli({ "--project", temporary, "generate", "schema" })).to.equal(0)

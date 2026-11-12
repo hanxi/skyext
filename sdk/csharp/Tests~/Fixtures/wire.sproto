@@ -1,5 +1,6 @@
 .package { type 0 : integer session 1 : integer }
 .child { id 0 : integer name 1 : string }
+.entry { key 0 : string value 1 : integer }
 .payload {
     id 0 : integer
     text 2 : string
@@ -12,6 +13,7 @@
     doubles 9 : *double
     flags 10 : *boolean
     fixed 11 : integer(2)
+    values 12 : *entry()
 }
 echo 1 { request payload response payload }
 notice 2 { request payload }

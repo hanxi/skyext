@@ -23,7 +23,7 @@ account.Dispose();
 
 正式登录由平台提供 token；`AccountClient.DevLoginAsync` 仅用于开发。Account 层还提供选服、查询角色、创角和网关列表。门面每次重连重新发现网关，仅完整登录时请求 token；`preferTcp: false` 选择 WebSocket。
 
-所有 sproto integer、会话 ID、角色 ID 和 JSON 整数使用 `long`，不能经 `float` 或 `double` 转换。binary 使用 `byte[]`；数组解码为 `List<object>`，带 key 的结构体数组解码为 `Dictionary<object, object>`。业务字段使用 `Dictionary<string, object>`，游戏可在外层提供自己的类型适配，不需要修改 SDK。
+所有 sproto integer、会话 ID、角色 ID 和 JSON 整数使用 `long`，不能经 `float` 或 `double` 转换。binary 使用 `byte[]`；数组解码为 `List<object>`，带 key 的结构体数组解码为 `Dictionary<object, object>`。业务字段使用 `Dictionary<string, object>`，游戏可通过 `generate client csharp` 生成 DTO 与显式映射，不需要修改 SDK；见 [C# 协议生成](../../docs/guide/client_csharp_generation.md)。
 
 `SessionClient` 构造时捕获 `SynchronizationContext`，推送、状态和错误事件通过该上下文派发。Unity 中在主线程创建会话，并在登录前注册推送事件；`await` 后的玩法代码也应保持 Unity 主线程调用规则。可将会话赋给 `SessionLifecycle.Session`，应用回到前台时重新检查连接，组件销毁时停止会话。
 
