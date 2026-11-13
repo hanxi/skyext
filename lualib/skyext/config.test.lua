@@ -127,19 +127,18 @@ local function harness(env_values)
                 if h.before_set then
                     h.before_set(key, value)
                 end
+                assert(h.env[key] == nil, "Native SETENV cannot overwrite: " .. key)
                 h.sets[key] = value
                 h.env[key] = value
             end,
         },
-        ["skynet.core"] = {
-            command = function(command, data)
-                assert(command == "SETENV")
-                local key, value = assert(data:match("^(%S+) (.*)$"))
-                if h.before_set then
-                    h.before_set(key, value)
+        config_gate = {
+            run = function(fn)
+                h.gate_calls = (h.gate_calls or 0) + 1
+                if h.before_gate then
+                    h.before_gate()
                 end
-                h.sets[key] = value
-                h.env[key] = value
+                return fn()
             end,
         },
     }
@@ -324,32 +323,44 @@ t.describe("config.init", function()
             t.expect(shared.app_config_loaded).to.equal("true")
         end)
     end)
-    t.it("finishes when services interleave between a setting read and its native write", function()
+    t.it("rechecks readiness when another service finishes before the publication gate", function()
         with_config({ ["app.lua"] = 'name = "demo"\nport = 8080\n' }, function(dir)
             local shared = { app_config_path = fs.join(dir, "app.lua") }
             local first, second = harness(shared), harness(shared)
-            first.before_set = function(key)
-                if key ~= "app_config_loaded" then
-                    first.before_set = nil
-                    second.config.init()
-                end
+            first.before_gate = function()
+                first.before_gate = nil
+                second.config.init()
             end
             first.config.init()
             t.expect(shared.port).to.equal("8080")
             t.expect(second.sets.port).to.equal("8080")
+            t.expect(first.sets).to.equal({})
+            t.expect(first.gate_calls).to.equal(1)
             t.expect(shared.name).to.equal("demo")
             t.expect(shared.app_config_loaded).to.equal("true")
         end)
     end)
     t.it("rejects conflicting existing settings and does not announce readiness", function()
-        with_config({ ["app.lua"] = "port = 8080\n" }, function(dir)
+        with_config({ ["app.lua"] = "port = 8080\nfresh = true\n" }, function(dir)
             local h = harness({ app_config_path = fs.join(dir, "app.lua"), port = "9090" })
             t.expect(function()
                 h.config.init()
             end).to
                 .throw()
             t.expect(h.env.port).to.equal("9090")
+            t.expect(h.sets).to.equal({})
             t.expect(h.env.app_config_loaded).to.equal(nil)
+        end)
+    end)
+
+    t.it("rejects reserved readiness settings before publishing", function()
+        with_config({ ["app.lua"] = "app_config_loaded = true\nport = 8080\n" }, function(dir)
+            local h = harness({ app_config_path = fs.join(dir, "app.lua") })
+            t.expect(function()
+                h.config.init()
+            end).to
+                .throw("app_config_loaded is reserved")
+            t.expect(h.sets).to.equal({})
         end)
     end)
 

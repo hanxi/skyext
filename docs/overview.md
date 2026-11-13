@@ -97,6 +97,8 @@ Account 读写 MongoDB 里的账号与角色，从 etcd 的区服目录读服务
 3. `lualib/loader.lua` 依次配置服务局部、节点、游戏公共、引擎和 skynet 的 Lua 模块搜索路径，并加载 `require "skyext"`。
 4. `lualib/skyext/init.lua` 注册初始化回调：`skyext.config` 读取 `app_config_path` 指向的应用配置，`skyext.log` 初始化日志；随后执行服务自身的入口文件。
 
+应用配置发布由 `config_gate` 原生模块在进程内串行执行，完整就绪后才设置 `app_config_loaded`；读取与序列化在锁外完成。不同 Lua 服务的本地队列不能替代此同步，升级后需重编译引擎原生模块。
+
 搜索优先级允许服务或游戏层覆盖自己的模块，但引擎 Lua 模块应通过 `require "skyext.<模块>"` 引用，避免与同名业务模块冲突。`config.get`、`get_number`、`get_boolean`、`get_table` 分别读取字符串、数值、布尔和表类型的应用配置。配置文件和示例见[快速上手：理解并修改配置](getting-started.md)。
 
 ## 核心能力与实现位置

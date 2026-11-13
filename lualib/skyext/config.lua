@@ -1,5 +1,5 @@
 local skynet = require "skynet"
-local core = require "skynet.core"
+local gate = require "config_gate"
 
 local M = {}
 local conf = {}
@@ -124,9 +124,7 @@ local function publish(key, value)
     local current = skynet.getenv(key)
     assert(current == nil or current == value, "Conflicting application configuration key: " .. key)
     if current == nil then
-        -- Other services can publish the same immutable settings between this read
-        -- and write. SETENV is idempotent here; skynet.setenv's assertion is not.
-        core.command("SETENV", key .. " " .. value)
+        skynet.setenv(key, value)
     end
 end
 
@@ -144,15 +142,33 @@ function M.init()
     if not ok then
         error("load app config failed:" .. result)
     end
+    assert(result.app_config_loaded == nil, "app_config_loaded is reserved for configuration readiness")
+    local values = {}
     for k, v in pairs(result) do
         if type(v) == "table" then
-            publish(k, M.serialize(v))
+            values[k] = M.serialize(v)
         else
-            publish(k, tostring(v))
+            values[k] = tostring(v)
         end
     end
-    -- A service that observes readiness must be able to read every setting.
-    publish("app_config_loaded", "true")
+    -- File I/O and serialization stay outside the process-wide native gate.
+    -- No service calls or yields are allowed while publishing. Lua queues are
+    -- per service, so they cannot serialize different Skynet worker threads.
+    gate.run(function()
+        if skynet.getenv("app_config_loaded") then
+            return
+        end
+        -- Check the entire configuration before writing any setting.
+        for key, value in pairs(values) do
+            local current = skynet.getenv(key)
+            assert(current == nil or current == value, "Conflicting application configuration key: " .. key)
+        end
+        for key, value in pairs(values) do
+            publish(key, value)
+        end
+        -- Readers may bypass the gate only after every setting is available.
+        publish("app_config_loaded", "true")
+    end)
 end
 
 return M

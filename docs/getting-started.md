@@ -102,7 +102,9 @@ local secret = config.get("login_jwt_secret")
 
 `config.get*` 在配置不存在时返回 `nil`；应用配置中的 table 会序列化进 skynet 环境，再由 `get_table` 反序列化。
 
-应用配置是节点启动期快照。多个 Lua 服务同时初始化时可重复发布相同值，全部键就绪后才发布完成标志；不同值的重复键仍报错。表序列化按固定顺序输出，避免各 Lua 服务的遍历顺序造成误冲突。运行期间修改文件不会更新已加载配置，需要重启节点。
+应用配置是节点启动期快照。多个 Lua 服务通过进程共享的原生发布锁初始化；先校验已有键，再发布缺失值，全部就绪后才写完成标志 `app_config_loaded`，其余服务重新检查标志后返回。该标志由框架保留，不能写在应用配置中。表序列化按固定顺序输出，已有键的不同值报错；运行期间修改文件需重启节点。
+
+升级框架后执行 `make build`，确保新原生模块 `config_gate.so` 已构建。配置文件读取与序列化在锁外完成，锁内仅发布不可变值，不允许 yield 或 I/O。`skynet.setenv` 和原始 `SETENV` 均不能覆盖已有键；Lua 服务内部队列无法防止其他工作线程并发写入。真实线程回归可执行 `./bin/skyext test lualib/skyext/config_startup.test.lua`，不依赖 MongoDB/etcd。
 
 `common.app.lua` 里有三处**只适用于本地开发**，部署前必须处理：
 
