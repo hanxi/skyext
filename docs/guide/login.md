@@ -288,6 +288,8 @@ ws_keyfile = "etc/keys/server-key.pem"
 
 区服（server）→ 逻辑服（game）→ 战区（zone）的映射存在 etcd 的区服目录里，由 GM 命令 `realm_open`、`realm_set_zone` 维护，见[架构概览](../overview.md)。`example/etc/nodes/common.app.lua` 里的 `realm_seed` 只在目录完全为空时写入一次，供本地开发和新环境首次启动：
 
+配置 `etcd_config.key_prefix` 时，区服目录与网关记录存放在此前缀下；同一集群的节点使用相同前缀。初始化读取和后续 watch 都按此前缀识别完整存储键，写入参数仍使用相对键。
+
 ```lua
 realm_seed = {
     zones = { zone1 = {} },

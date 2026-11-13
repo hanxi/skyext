@@ -47,7 +47,13 @@ local g_gate_synced = false
 local g_gate_timer
 
 local function parse_key(key)
-    local kind, name = key:match("^" .. PREFIX .. "(%a+)/(.+)$")
+    -- The etcd client accepts relative keys and returns full stored keys.
+    -- Match the namespace literally; configuration may contain pattern characters.
+    local full_prefix = (g_etcd_client.key_prefix or "") .. PREFIX
+    if key:sub(1, #full_prefix) ~= full_prefix then
+        return nil
+    end
+    local kind, name = key:sub(#full_prefix + 1):match("^(%a+)/(.+)$")
     local field = kind and KINDS[kind]
     if not field then
         return nil

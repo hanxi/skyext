@@ -21,7 +21,7 @@ local function harness(opts)
         lease_valid = opts.lease_valid ~= false,
     }
 
-    local client = {}
+    local client = { key_prefix = opts.key_prefix or "" }
     function client:readdir(prefix)
         t.expect(prefix).to.equal(PREFIX)
         local kvs = {}
@@ -31,6 +31,7 @@ local function harness(opts)
         return { status = 200, body = { header = { revision = tostring(h.revision) }, kvs = kvs } }
     end
     function client:setnx(key, value)
+        key = client.key_prefix .. key
         if h.store[key] == nil then
             h.store[key] = value
             h.revision = h.revision + 1
@@ -39,6 +40,7 @@ local function harness(opts)
     end
     function client:set(key, value, set_opts)
         h.sets[#h.sets + 1] = key
+        key = client.key_prefix .. key
         h.store[key] = value
         h.leases[key] = set_opts and set_opts.lease
         h.revision = h.revision + 1
@@ -46,9 +48,24 @@ local function harness(opts)
     end
     function client:delete(key)
         h.deletes[#h.deletes + 1] = key
+        key = client.key_prefix .. key
         h.store[key] = nil
         h.revision = h.revision + 1
         return { status = 200, body = {} }
+    end
+    function client:watchdir(prefix)
+        t.expect(prefix).to.equal(PREFIX)
+        local consumed = false
+        return setmetatable({}, {
+            __close = function() end,
+            __call = function()
+                if consumed then
+                    return nil
+                end
+                consumed = true
+                return { result = { events = opts.watch_events or {}, header = { revision = "20" } } }
+            end,
+        })
     end
 
     local imports = {
@@ -56,8 +73,12 @@ local function harness(opts)
             start = function(f)
                 h.boot = f
             end,
-            -- watch 循环在测试里不跑，事件由用例直接喂给 apply
-            fork = function() end,
+            fork = function(fn)
+                h.watch = fn
+            end,
+            sleep = function()
+                error("test watch stopped")
+            end,
         },
         ["skyext.etcd"] = {
             new = function()
@@ -153,6 +174,47 @@ local SEED = {
 }
 
 t.describe("realm directory", function()
+    t.it("loads full returned keys under a literal namespace prefix", function()
+        local namespace = "/tenant.v2%/"
+        local h = harness({
+            key_prefix = namespace,
+            store = {
+                [namespace .. PREFIX .. "server/s1"] = { game = "game1" },
+                [namespace .. PREFIX .. "gate/gate1"] = { tcp_addr = "127.0.0.1:7012" },
+                ["/other/" .. PREFIX .. "server/foreign"] = { game = "other" },
+            },
+        })
+        t.expect(h.CMD.snapshot().servers.s1.game).to.equal("game1")
+        t.expect(h.CMD.snapshot().gates.gate1.tcp_addr).to.equal("127.0.0.1:7012")
+        t.expect(h.CMD.snapshot().servers.foreign).to.be_nil()
+    end)
+    t.it("seeds namespaced directories exactly once without doubling the prefix", function()
+        local namespace = "/tenant/"
+        local h = harness({ key_prefix = namespace, seed = SEED })
+        t.expect(h.CMD.snapshot().servers.s1.game).to.equal("game1")
+        t.expect(h.store[namespace .. PREFIX .. "zone/zone1"]).to.equal({})
+        t.expect(h.store[namespace .. namespace .. PREFIX .. "zone/zone1"]).to.be_nil()
+    end)
+    t.it("applies namespaced watch puts and deletes using the same key rules as initial reads", function()
+        local namespace = "/tenant/"
+        local h = harness({
+            key_prefix = namespace,
+            store = {
+                [namespace .. PREFIX .. "server/s1"] = { game = "old" },
+            },
+            watch_events = {
+                { type = "DELETE", kv = { key = namespace .. PREFIX .. "server/s1" } },
+                { kv = { key = namespace .. PREFIX .. "server/s2", value = { game = "new" } } },
+                { kv = { key = "/other/" .. PREFIX .. "server/foreign", value = { game = "other" } } },
+            },
+        })
+        local ok, err = pcall(h.watch)
+        assert(not ok and tostring(err):find("test watch stopped", 1, true))
+        t.expect(h.CMD.snapshot().servers.s1).to.be_nil()
+        t.expect(h.CMD.snapshot().servers.s2.game).to.equal("new")
+        t.expect(h.CMD.snapshot().servers.foreign).to.be_nil()
+        t.expect(h.CMD.snapshot().revision).to.equal(20)
+    end)
     t.it("loads servers, games and zones from etcd", function()
         local h = harness({
             store = {
