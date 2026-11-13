@@ -77,6 +77,24 @@ t.describe("config.serialize", function()
         t.expect(restored.nested.a).to.equal(true)
         t.expect(restored.nested.b[2]).to.equal(2)
     end)
+    t.it("serializes equivalent tables identically despite different iteration orders", function()
+        local function ordered(keys)
+            local values = { a = { nested = 1 }, z = 2 }
+            return setmetatable(values, {
+                __pairs = function()
+                    local index = 0
+                    return function()
+                        index = index + 1
+                        local key = keys[index]
+                        if key then
+                            return key, values[key]
+                        end
+                    end
+                end,
+            })
+        end
+        t.expect(config.serialize(ordered({ "a", "z" }))).to.equal(config.serialize(ordered({ "z", "a" })))
+    end)
 end)
 
 t.describe("config.get", function()
@@ -98,9 +116,28 @@ local function harness(env_values)
         skynet = {
             getenv = function(key)
                 h.gets[key] = (h.gets[key] or 0) + 1
-                return h.env[key]
+                local value = h.env[key]
+                if h.on_get then
+                    h.on_get(key)
+                end
+                return value
             end,
             setenv = function(key, value)
+                assert(h.env[key] == nil, "Can't setenv exist key : " .. key)
+                if h.before_set then
+                    h.before_set(key, value)
+                end
+                h.sets[key] = value
+                h.env[key] = value
+            end,
+        },
+        ["skynet.core"] = {
+            command = function(command, data)
+                assert(command == "SETENV")
+                local key, value = assert(data:match("^(%S+) (.*)$"))
+                if h.before_set then
+                    h.before_set(key, value)
+                end
                 h.sets[key] = value
                 h.env[key] = value
             end,
@@ -257,6 +294,62 @@ t.describe("config.init", function()
             local h = harness({ app_config_path = fs.join(dir, "app.lua") })
             h.config.init()
             t.expect(h.sets.app_config_loaded).to.equal("true")
+        end)
+    end)
+    t.it("publishes readiness only after every application setting is available", function()
+        with_config({ ["app.lua"] = 'name = "demo"\ndb = { port = 27017 }\n' }, function(dir)
+            local h = harness({ app_config_path = fs.join(dir, "app.lua") })
+            h.before_set = function(key)
+                if key == "app_config_loaded" then
+                    t.expect(h.env.name).to.equal("demo")
+                    t.expect(h.config.get_table("db").port).to.equal(27017)
+                end
+            end
+            h.config.init()
+        end)
+    end)
+    t.it("finishes when another service initializes after the first readiness read", function()
+        with_config({ ["app.lua"] = 'name = "demo"\ndb = { port = 27017, hosts = { "one", "two" } }\n' }, function(dir)
+            local shared = { app_config_path = fs.join(dir, "app.lua") }
+            local first, second = harness(shared), harness(shared)
+            first.on_get = function(key)
+                if key == "app_config_loaded" then
+                    first.on_get = nil
+                    second.config.init()
+                end
+            end
+            first.config.init()
+            t.expect(first.config.get("name")).to.equal("demo")
+            t.expect(second.config.get_table("db").hosts).to.equal({ "one", "two" })
+            t.expect(shared.app_config_loaded).to.equal("true")
+        end)
+    end)
+    t.it("finishes when services interleave between a setting read and its native write", function()
+        with_config({ ["app.lua"] = 'name = "demo"\nport = 8080\n' }, function(dir)
+            local shared = { app_config_path = fs.join(dir, "app.lua") }
+            local first, second = harness(shared), harness(shared)
+            first.before_set = function(key)
+                if key ~= "app_config_loaded" then
+                    first.before_set = nil
+                    second.config.init()
+                end
+            end
+            first.config.init()
+            t.expect(shared.port).to.equal("8080")
+            t.expect(second.sets.port).to.equal("8080")
+            t.expect(shared.name).to.equal("demo")
+            t.expect(shared.app_config_loaded).to.equal("true")
+        end)
+    end)
+    t.it("rejects conflicting existing settings and does not announce readiness", function()
+        with_config({ ["app.lua"] = "port = 8080\n" }, function(dir)
+            local h = harness({ app_config_path = fs.join(dir, "app.lua"), port = "9090" })
+            t.expect(function()
+                h.config.init()
+            end).to
+                .throw()
+            t.expect(h.env.port).to.equal("9090")
+            t.expect(h.env.app_config_loaded).to.equal(nil)
         end)
     end)
 

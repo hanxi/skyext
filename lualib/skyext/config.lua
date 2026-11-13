@@ -1,4 +1,5 @@
 local skynet = require "skynet"
+local core = require "skynet.core"
 
 local M = {}
 local conf = {}
@@ -73,12 +74,13 @@ end
 
 function M.serialize(t)
     if type(t) == "table" then
-        local parts = { "{" }
+        local parts = {}
         for k, v in pairs(t) do
             parts[#parts + 1] = "[" .. M.serialize(k) .. "]=" .. M.serialize(v) .. ","
         end
-        parts[#parts + 1] = "}"
-        return table.concat(parts)
+        -- Different Lua services may enumerate the same table in different orders.
+        table.sort(parts)
+        return "{" .. table.concat(parts) .. "}"
     elseif type(t) == "string" then
         return string.format("%q", t)
     else
@@ -118,6 +120,16 @@ local function load_config(config_name)
     return result
 end
 
+local function publish(key, value)
+    local current = skynet.getenv(key)
+    assert(current == nil or current == value, "Conflicting application configuration key: " .. key)
+    if current == nil then
+        -- Other services can publish the same immutable settings between this read
+        -- and write. SETENV is idempotent here; skynet.setenv's assertion is not.
+        core.command("SETENV", key .. " " .. value)
+    end
+end
+
 function M.init()
     local app_config_loaded = skynet.getenv("app_config_loaded")
     if app_config_loaded then
@@ -132,14 +144,15 @@ function M.init()
     if not ok then
         error("load app config failed:" .. result)
     end
-    skynet.setenv("app_config_loaded", "true")
     for k, v in pairs(result) do
         if type(v) == "table" then
-            skynet.setenv(k, M.serialize(v))
+            publish(k, M.serialize(v))
         else
-            skynet.setenv(k, tostring(v))
+            publish(k, tostring(v))
         end
     end
+    -- A service that observes readiness must be able to read every setting.
+    publish("app_config_loaded", "true")
 end
 
 return M
