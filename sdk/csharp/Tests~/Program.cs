@@ -219,6 +219,31 @@ internal static class Program
                 Check(await first == null, "cancelled pending completes");
                 await client.CloseAsync();
             });
+            await Test("reconnect tolerates a connection cycle drained during pending cleanup", async () =>
+            {
+                var server = new Server { IgnorePing = true };
+                using var client = server.Client();
+                Check(await client.StartAsync(), "login");
+                var pending = client.RequestAsync("login.ping");
+                await Until(() => server.Codec.Requests.Values.Any(r => r.Name == "login.ping"));
+                var previous = server.Current;
+                using var reconnecting = new ManualResetEventSlim();
+                server.Connecting = () => reconnecting.Set();
+                server.Codec.Forgetting = () =>
+                {
+                    server.Codec.Forgetting = null;
+                    // Inline EOF enters the reader's finally on this thread.
+                    // Hold cleanup until the supervisor has disposed that cycle
+                    // and started connecting again, before Drop calls Cancel.
+                    previous.Dispose();
+                    Check(reconnecting.Wait(TimeSpan.FromSeconds(3)), "supervisor drains the old cycle");
+                };
+                client.Reconnect();
+                Check(await pending == null, "old handshake completes");
+                await Until(() => server.Resumes == 1 && client.Online);
+                Check((await client.RequestAsync("echo")).Integer("ok") == 1, "new connection remains usable");
+                await client.CloseAsync();
+            });
             Console.WriteLine("All C# SDK checks passed");
             return 0;
         }
@@ -227,6 +252,7 @@ internal static class Program
 
     private sealed class Codec : IProtocolCodec
     {
+        public Action Forgetting;
         private long packetId;
         public readonly ConcurrentDictionary<long, (string Name, IDictionary<string, object> Body)> Requests = new ConcurrentDictionary<long, (string, IDictionary<string, object>)>();
         private readonly ConcurrentDictionary<long, Packet> replies = new ConcurrentDictionary<long, Packet>();
@@ -247,6 +273,7 @@ internal static class Program
         }
         public void ForgetResponse(long session)
         {
+            Forgetting?.Invoke();
         }
         public byte[] Response(long id, Dictionary<string, object> body, bool push = false)
         {
@@ -261,6 +288,7 @@ internal static class Program
         public readonly Codec Codec = new Codec();
         public readonly ConcurrentQueue<long> Business = new ConcurrentQueue<long>();
         public Connection Current;
+        public Action Connecting;
         public int Logins, Resumes;
         public volatile bool HoldBusiness, PushBeforeLogin, Replay, ReplayFirst, RejectResume, IgnorePing, BadPingCount;
         private long sent;
@@ -277,6 +305,7 @@ internal static class Program
         });
         public Task<ITransportConnection> ConnectAsync(Uri endpoint, CancellationToken cancellation)
         {
+            Connecting?.Invoke();
             Current = new Connection(this);
             return Task.FromResult<ITransportConnection>(Current);
         }
@@ -335,7 +364,8 @@ internal static class Program
     {
         private readonly Server server;
         private readonly ConcurrentQueue<byte[]> queue = new ConcurrentQueue<byte[]>();
-        private readonly SemaphoreSlim ready = new SemaphoreSlim(0);
+        private readonly object sync = new object();
+        private TaskCompletionSource<byte[]> reader;
         private bool closed;
         public Connection(Server server)
         {
@@ -344,8 +374,14 @@ internal static class Program
         public void Reply(long id, Dictionary<string, object> body) => Raw(server.Codec.Response(id, body));
         public void Raw(byte[] bytes)
         {
-            queue.Enqueue(bytes);
-            ready.Release();
+            TaskCompletionSource<byte[]> waiting;
+            lock (sync)
+            {
+                waiting = reader;
+                reader = null;
+                if (waiting == null) queue.Enqueue(bytes);
+            }
+            waiting?.TrySetResult(bytes);
         }
         public Task SendAsync(byte[] bytes, CancellationToken cancellation)
         {
@@ -354,19 +390,26 @@ internal static class Program
         }
         public async Task<byte[]> ReceiveAsync(CancellationToken cancellation)
         {
-            await ready.WaitAsync(cancellation);
-            if (closed)
+            TaskCompletionSource<byte[]> waiting;
+            lock (sync)
             {
-                throw new EndOfStreamException();
+                if (closed) throw new EndOfStreamException();
+                if (queue.TryDequeue(out var bytes)) return bytes;
+                reader = waiting = new TaskCompletionSource<byte[]>();
             }
-
-            queue.TryDequeue(out var bytes);
-            return bytes;
+            using (cancellation.Register(() => waiting.TrySetCanceled()))
+                return await waiting.Task.ConfigureAwait(false);
         }
         public void Dispose()
         {
-            closed = true;
-            ready.Release();
+            TaskCompletionSource<byte[]> waiting;
+            lock (sync)
+            {
+                closed = true;
+                waiting = reader;
+                reader = null;
+            }
+            waiting?.TrySetException(new EndOfStreamException());
         }
     }
 

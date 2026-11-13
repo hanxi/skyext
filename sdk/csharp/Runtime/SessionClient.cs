@@ -244,7 +244,10 @@ namespace Skyext.Client
                 FailPending(true);
                 controls.Clear();
             }
-            cancellation?.Cancel();
+            // The supervisor can drain and dispose this cycle after we detach
+            // it above. In that case there is no remaining work to cancel.
+            try { cancellation?.Cancel(); }
+            catch (ObjectDisposedException) { }
             current.Dispose();
             Notify(() => StateChanged?.Invoke(SessionState.Offline));
             Signal();
