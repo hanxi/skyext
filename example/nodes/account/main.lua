@@ -12,8 +12,8 @@ local function launcher_accountnode()
         host = config.get("account_http_host") or "0.0.0.0",
         port = port,
         agent_count = agent_count,
+        routers = { "account_router" },
     })
-    account_http:register_router("account_router")
 end
 
 skynet.start(function()

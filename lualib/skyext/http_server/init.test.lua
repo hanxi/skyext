@@ -68,6 +68,25 @@ t.describe("http_server 命名实例", function()
         end
     end)
 
+    t.it("初始路由在监听前加载且返回后所有 agent 均可处理", function()
+        local socket = require "skynet.socket"
+        local skynet = require "skynet"
+        local listener, _, port = socket.listen("127.0.0.1", 0)
+        socket.close(listener)
+        skynet.setenv("http_startup_test_port", port)
+        local info = http_server.new("test_initial_routes"):start({
+            host = "127.0.0.1",
+            port = port,
+            agent_count = 3,
+            routers = { "skyext.http_server.fixtures.startup_router" },
+        })
+        for _ = 1, 6 do
+            local status, body = t.http.get_json("127.0.0.1:" .. info.port, "/public/ping")
+            t.expect(status).to.equal(200)
+            t.expect(body.scope).to.equal("public")
+        end
+    end)
+
     t.it("POST 路由可用", function()
         local status, body = t.http.post_json(public_host, "/public/echo", { msg = "hello" })
         t.expect(status).to.equal(200)

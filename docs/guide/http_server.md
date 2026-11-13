@@ -6,11 +6,13 @@
 local http_server = require "skyext.http_server"
 
 local s = http_server.new("account")
-s:start({ host = "0.0.0.0", port = 8080, agent_count = 8 })
-s:register_router("account_router")
+s:start({
+    host = "0.0.0.0", port = 8080, agent_count = 8,
+    routers = { "account_router" },
+})
 ```
 
-实例名必须是 `[%a_][%w_]*`；同一个 Lua 虚拟机里 `new` 同一个名字拿到的是同一个实例。`start` 的 `host` 默认 `0.0.0.0`、`port` 默认 `8080`、`agent_count` 默认 8，`port` 传 `0` 时由系统分配，返回的 `{ host, port, agent_count, limits }` 里是实际监听信息。`register_router` 必须在 `start` 之后调用，返回时所有 agent 都已注册完；可以调多次，同 `method + path` 由后注册的覆盖。
+实例名必须是 `[%a_][%w_]*`；同一个 Lua 虚拟机里 `new` 同一个名字拿到的是同一个实例。`start` 的 `host` 默认 `0.0.0.0`、`port` 默认 `8080`、`agent_count` 默认 8，`port` 传 `0` 时由系统分配，返回的 `{ host, port, agent_count, limits }` 里是实际监听信息。`routers` 可传启动路由模块数组；全部 agent 加载完成后才开始监听，避免首次请求命中尚未就绪的路由。需要启动即提供的路由放入此数组；加载失败不会开放业务端口。动态 `register_router` 必须在 `start` 之后调用，返回时所有 agent 都已注册完；可以调多次，同 `method + path` 由后注册的覆盖。
 
 ## 资源上限
 

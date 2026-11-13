@@ -103,6 +103,15 @@ return function(server_name)
             agents[agent_id] = service.new(service_name, agent_main, server_name, agent_id, limits, self_addr)
         end
 
+        -- Startup routers must be installed on every agent before accepting clients.
+        -- Loading a router may yield while its dependencies initialize.
+        for _, router_name in ipairs(conf.routers or {}) do
+            assert(type(router_name) == "string" and router_name ~= "", "invalid router name")
+            for _, agent in ipairs(agents) do
+                skynet.call(agent, "lua", "register_router", router_name)
+            end
+        end
+
         local listen_id, bind_host, bind_port = socket.listen(host, port)
         local balance = 1
         socket.start(listen_id, function(id, addr)
