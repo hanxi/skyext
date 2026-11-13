@@ -32,7 +32,7 @@ internal static class Program
     }
     private static async Task Test(string name, Func<Task> test)
     {
-        await test().WaitAsync(TimeSpan.FromSeconds(10));
+        await TestTasks.WaitAsync(test(), TimeSpan.FromSeconds(10));
         Console.WriteLine("PASS " + name);
     }
 
@@ -244,6 +244,8 @@ internal static class Program
                 Check((await client.RequestAsync("echo")).Integer("ok") == 1, "new connection remains usable");
                 await client.CloseAsync();
             });
+            await Test("TCP transport framing, EOF, cancellation and disposal", TransportCases.RunAsync);
+            await Test("TCP backpressure cancellation drains send and receive", TransportCases.RunBackpressuredSendAsync);
             Console.WriteLine("All C# SDK checks passed");
             return 0;
         }

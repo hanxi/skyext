@@ -56,12 +56,12 @@ namespace Skyext.Client
                 this.client = client;
                 stream = client.GetStream();
             }
-            private async Task Read(byte[] bytes, CancellationToken cancellation)
+            private async Task Read(byte[] bytes)
             {
                 int offset = 0;
                 while (offset < bytes.Length)
                 {
-                    int n = await stream.ReadAsync(bytes, offset, bytes.Length - offset, cancellation).ConfigureAwait(false);
+                    int n = await stream.ReadAsync(bytes, offset, bytes.Length - offset, CancellationToken.None).ConfigureAwait(false);
                     if (n == 0)
                     {
                         throw new EndOfStreamException();
@@ -72,19 +72,34 @@ namespace Skyext.Client
             }
             public async Task<byte[]> ReceiveAsync(CancellationToken cancellation)
             {
-                var header = new byte[2];
-                await Read(header, cancellation).ConfigureAwait(false);
-                int length = header[0] << 8 | header[1];
-                if (length == 0)
+                cancellation.ThrowIfCancellationRequested();
+                // Mono can leave its TCP I/O task pending when its token is
+                // cancelled.
+                // Abort the connection instead, so every outstanding I/O ends.
+                using (cancellation.Register(Dispose))
                 {
-                    throw new InvalidDataException("Empty TCP packet");
-                }
+                    try
+                    {
+                        var header = new byte[2];
+                        await Read(header).ConfigureAwait(false);
+                        int length = header[0] << 8 | header[1];
+                        if (length == 0)
+                        {
+                            throw new InvalidDataException("Empty TCP packet");
+                        }
 
-                var bytes = new byte[length];
-                await Read(bytes, cancellation).ConfigureAwait(false);
-                return bytes;
+                        var bytes = new byte[length];
+                        await Read(bytes).ConfigureAwait(false);
+                        cancellation.ThrowIfCancellationRequested();
+                        return bytes;
+                    }
+                    catch (Exception) when (cancellation.IsCancellationRequested)
+                    {
+                        throw new OperationCanceledException(cancellation);
+                    }
+                }
             }
-            public Task SendAsync(byte[] bytes, CancellationToken cancellation)
+            public async Task SendAsync(byte[] bytes, CancellationToken cancellation)
             {
                 if (bytes.Length == 0 || bytes.Length > ushort.MaxValue)
                 {
@@ -95,7 +110,19 @@ namespace Skyext.Client
                 frame[0] = (byte)(bytes.Length >> 8);
                 frame[1] = (byte)bytes.Length;
                 Buffer.BlockCopy(bytes, 0, frame, 2, bytes.Length);
-                return stream.WriteAsync(frame, 0, frame.Length, cancellation);
+                cancellation.ThrowIfCancellationRequested();
+                using (cancellation.Register(Dispose))
+                {
+                    try
+                    {
+                        await stream.WriteAsync(frame, 0, frame.Length, CancellationToken.None).ConfigureAwait(false);
+                        cancellation.ThrowIfCancellationRequested();
+                    }
+                    catch (Exception) when (cancellation.IsCancellationRequested)
+                    {
+                        throw new OperationCanceledException(cancellation);
+                    }
+                }
             }
             public void Dispose() => client.Dispose();
         }

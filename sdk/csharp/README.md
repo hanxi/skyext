@@ -31,6 +31,8 @@ account.Dispose();
 
 连接清理与监督循环可能并发完成：旧连接取消源已随循环释放时，迟到的断线取消视为已完成，仍继续关闭旧传输及通知。会话测试使用同步 EOF 和握手清理检查点复现该顺序，验证重连后仍可发送业务请求。
 
+TCP 连接的 I/O 取消会终止该连接，完成同连接上等待的收发。通过关闭套接字结束 I/O，避免 Mono 的原生读取取消留下挂起任务；取消后返回 `OperationCanceledException`。会话的单条业务请求取消仍只结束客户端等待，不会因此关闭角色连接或撤销服务端业务。
+
 内置传输使用原生 TCP 和 `ClientWebSocket`；WebGL、小程序等平台应实现相应 `ITransport`。核心没有动态代码生成，但 Unity 编辑器、IL2CPP 和目标平台的发布构建仍需在实际项目中验证。
 
 从框架根目录验证（测试程序使用 .NET 10 SDK）：
@@ -43,3 +45,11 @@ dotnet run --project sdk/csharp/Tests~/Skyext.Client.Tests.csproj -- --e2e http:
 ```
 
 测试使用 Lua sproto 生成的字节夹具交叉验证整数、二进制、Unicode、数组、映射与浮点编码，并验证黑洞连接、重放顺序、重复包和完整重新登录。E2E 需要示例 Account 与 Role 节点及可用的 MongoDB、etcd；默认读取 `example/build/proto/sproto.spb`，可用 `SKYEXT_SPB` 指定其他路径。
+
+在 Linux Unity Editor 的 Mono 上复测同一套 SDK 检查：
+
+```bash
+python3 sdk/csharp/Tests~/mono.py --unity /path/to/Editor/Unity --dotnet /path/to/dotnet
+```
+
+工具使用编辑器的 Mono 与 netstandard 2.1 引用，编译原始测试及 SDK 源码，不改写测试。它可复现仅在 Mono 出现的 TCP 取消等待；真实回环测试另覆盖拆包、粘包、半包断开、关闭、接收取消，以及背压下发送取消同时结束读取。桌面/Mono 检查不能替代目标平台 Player 验收。
