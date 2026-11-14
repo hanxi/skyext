@@ -245,7 +245,56 @@ internal static partial class Program
                 await client.CloseAsync();
             });
             await Test("TCP transport framing, EOF, cancellation and disposal", TransportCases.RunAsync);
+            await Test("automatic failed-login retries wait while explicit reconnect wakes the delay", async () =>
+            {
+                var server = new Server { RejectLogin = true };
+                using var client = server.Client(reconnectDelay: TimeSpan.FromSeconds(30));
+                Check(!await client.StartAsync(), "rejected login");
+                await Task.Delay(150);
+                Check(server.Logins == 1, "automatic retries must honor ReconnectDelay");
+                server.RejectLogin = false;
+                client.Reconnect();
+                await Until(() => client.Online);
+                Check(server.Logins == 2, "explicit reconnect interrupts the delay");
+                await TestTasks.WaitAsync(client.CloseAsync(), TimeSpan.FromSeconds(3));
+            });
+            await Test("invalidating a nonce cannot be undone by a late resume response", async () =>
+            {
+                var server = new Server();
+                using var client = server.Client();
+                Check(await client.StartAsync(), "login");
+                var send = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                server.ResumeSend = send.Task;
+                client.Reconnect();
+                // Decode the old resume response while its send continuation
+                // is still delayed. The caller then requires a full login.
+                await Until(() => server.Resumes == 1 && client.Diagnostics.PendingRequests == 0);
+                client.InvalidateNonce();
+                client.Reconnect();
+                server.ResumeSend = null;
+                send.SetResult(true);
+                await Until(() => client.Online);
+                Check(server.Logins == 2 && server.Resumes == 1,
+                    "late resume must not restore an explicitly invalidated nonce");
+                await client.CloseAsync();
+            });
             await Test("TCP backpressure cancellation drains send and receive", TransportCases.RunBackpressuredSendAsync);
+            await Test("invalidating a nonce rejects a late initial login response", async () =>
+            {
+                var server = new Server();
+                var send = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                server.LoginSend = send.Task;
+                using var client = server.Client();
+                var starting = client.StartAsync();
+                await Until(() => server.Logins == 1 && client.Diagnostics.PendingRequests == 0);
+                client.InvalidateNonce(); client.Reconnect();
+                server.LoginSend = null;
+                send.SetResult(true);
+                await Until(() => client.Online);
+                Check(!await starting && server.Logins == 2 && server.Resumes == 0,
+                    "invalidated initial login cannot turn the next attempt into a resume");
+                await client.CloseAsync();
+            });
             await Test("real TCP concurrent sessions recover through rejected logins and partial replies", SocketSessionRecovery);
             Console.WriteLine("All C# SDK checks passed");
             return 0;
@@ -292,10 +341,11 @@ internal static partial class Program
         public readonly ConcurrentQueue<long> Business = new ConcurrentQueue<long>();
         public Connection Current;
         public Action Connecting;
+        public Task ResumeSend, LoginSend;
         public int Logins, Resumes;
-        public volatile bool HoldBusiness, PushBeforeLogin, Replay, ReplayFirst, RejectResume, IgnorePing, BadPingCount;
+        public volatile bool HoldBusiness, PushBeforeLogin, Replay, ReplayFirst, RejectResume, RejectLogin, IgnorePing, BadPingCount;
         private long sent;
-        public SessionClient Client(bool fastHeartbeat = false, int limit = 256) => new SessionClient(new SessionOptions
+        public SessionClient Client(bool fastHeartbeat = false, int limit = 256, TimeSpan? reconnectDelay = null) => new SessionClient(new SessionOptions
         {
             Codec = Codec,
             Transport = this,
@@ -303,7 +353,7 @@ internal static partial class Program
             ResolveEndpoints = _ => Task.FromResult<IReadOnlyList<Uri>>(new[] { new Uri("tcp://test:1") }),
             LoginParameters = _ => Task.FromResult(new Dictionary<string, object> { ["rid"] = 1L }),
             HandshakeTimeout = TimeSpan.FromMilliseconds(100),
-            ReconnectDelay = TimeSpan.FromMilliseconds(10),
+            ReconnectDelay = reconnectDelay ?? TimeSpan.FromMilliseconds(10),
             PingInterval = TimeSpan.FromMilliseconds(fastHeartbeat ? 50 : 10000),
         });
         public Task<ITransportConnection> ConnectAsync(Uri endpoint, CancellationToken cancellation)
@@ -324,7 +374,7 @@ internal static partial class Program
                     Push(connection);
                 }
 
-                connection.Reply(id, new Dictionary<string, object> { ["code"] = 0L, ["rid"] = 1L, ["nonce"] = new byte[16] });
+                connection.Reply(id, new Dictionary<string, object> { ["code"] = RejectLogin ? 22L : 0L, ["rid"] = 1L, ["nonce"] = new byte[16] });
             }
             else if (request.Name == "login.resume")
             {
@@ -388,8 +438,11 @@ internal static partial class Program
         }
         public Task SendAsync(byte[] bytes, CancellationToken cancellation)
         {
-            server.Send(this, BitConverter.ToInt64(bytes));
-            return Task.CompletedTask;
+            long id = BitConverter.ToInt64(bytes);
+            string name = server.Codec.Requests[id].Name;
+            Task continuation = name == "login.resume" ? server.ResumeSend : name == "login.login" ? server.LoginSend : null;
+            server.Send(this, id);
+            return continuation ?? Task.CompletedTask;
         }
         public async Task<byte[]> ReceiveAsync(CancellationToken cancellation)
         {

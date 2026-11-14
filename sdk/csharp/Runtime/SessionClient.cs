@@ -62,7 +62,7 @@ namespace Skyext.Client
         private readonly Action<Action> dispatch;
         private ITransportConnection connection;
         private CancellationTokenSource connectionStop;
-        private long nextRequest, received, roleId;
+        private long nextRequest, received, roleId, nonceVersion;
         private byte[] nonce;
         private bool online, started, closed;
         private Task run;
@@ -187,6 +187,7 @@ namespace Skyext.Client
         {
             lock (sync)
             {
+                ++nonceVersion;
                 nonce = null;
             }
         }
@@ -268,7 +269,8 @@ namespace Skyext.Client
             catch (ObjectDisposedException) { }
             current.Dispose();
             Notify(() => StateChanged?.Invoke(SessionState.Offline));
-            Signal();
+            // Reader/handshake completion already wakes the supervisor. Only
+            // explicit Reconnect/Dispose should bypass the retry delay.
         }
 
         // Caller holds sync. Handshakes belong to a connection; business requests survive resumption.
@@ -447,11 +449,13 @@ namespace Skyext.Client
         {
             byte[] savedNonce;
             long savedRole, savedReceived;
+            long version;
             lock (sync)
             {
                 savedNonce = nonce;
                 savedRole = roleId;
                 savedReceived = received;
+                version = nonceVersion;
             }
             if (savedNonce != null)
             {
@@ -465,6 +469,10 @@ namespace Skyext.Client
                 {
                     lock (sync)
                     {
+                        // An explicit full-login request may invalidate the
+                        // nonce after this response was decoded but before its
+                        // continuation runs. Never restore that incarnation.
+                        if (nonceVersion != version) return false;
                         nonce = reply.Body.Bytes("nonce");
                         online = connection != null;
                     }
@@ -496,13 +504,14 @@ namespace Skyext.Client
                     return Online;
                 }
             }
-            Notify(() => StateChanged?.Invoke(SessionState.Relogin));
             lock (sync)
             {
+                if (nonceVersion != version) return false;
                 nonce = null;
                 received = 0;
                 FailPending(false);
             }
+            Notify(() => StateChanged?.Invoke(SessionState.Relogin));
             var parameters = await options.LoginParameters(cancellation).ConfigureAwait(false);
             if (parameters == null)
             {
@@ -517,6 +526,7 @@ namespace Skyext.Client
 
             lock (sync)
             {
+                if (nonceVersion != version) return false;
                 roleId = login.Body.Integer("rid");
                 nonce = login.Body.Bytes("nonce");
                 online = connection != null;
