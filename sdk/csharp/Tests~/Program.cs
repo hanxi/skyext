@@ -263,16 +263,14 @@ internal static partial class Program
                 var server = new Server();
                 using var client = server.Client();
                 Check(await client.StartAsync(), "login");
-                var send = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                server.ResumeSend = send.Task;
+                server.Codec.Decoding = packet => {
+                    if (server.Codec.Requests[packet.Session].Name == "login.resume")
+                    {
+                        server.Codec.Decoding = null;
+                        client.InvalidateNonce();
+                    }
+                };
                 client.Reconnect();
-                // Decode the old resume response while its send continuation
-                // is still delayed. The caller then requires a full login.
-                await Until(() => server.Resumes == 1 && client.Diagnostics.PendingRequests == 0);
-                client.InvalidateNonce();
-                client.Reconnect();
-                server.ResumeSend = null;
-                send.SetResult(true);
                 await Until(() => client.Online);
                 Check(server.Logins == 2 && server.Resumes == 1,
                     "late resume must not restore an explicitly invalidated nonce");
@@ -282,19 +280,21 @@ internal static partial class Program
             await Test("invalidating a nonce rejects a late initial login response", async () =>
             {
                 var server = new Server();
-                var send = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                server.LoginSend = send.Task;
                 using var client = server.Client();
+                server.Codec.Decoding = packet => {
+                    server.Codec.Decoding = null;
+                    client.InvalidateNonce();
+                };
                 var starting = client.StartAsync();
-                await Until(() => server.Logins == 1 && client.Diagnostics.PendingRequests == 0);
-                client.InvalidateNonce(); client.Reconnect();
-                server.LoginSend = null;
-                send.SetResult(true);
                 await Until(() => client.Online);
                 Check(!await starting && server.Logins == 2 && server.Resumes == 0,
                     "invalidated initial login cannot turn the next attempt into a resume");
                 await client.CloseAsync();
             });
+            await Test("request cancellation ends waiting during an active send", CancelActiveSend);
+            await Test("request cancellation ends waiting behind the send gate", CancelQueuedSend);
+            await Test("a decoded response does not wait for the send continuation", ReplyBeforeSendContinuation);
+            await Test("handshake timeout ends waiting during an active send", TimeoutActiveSend);
             await Test("real TCP concurrent sessions recover through rejected logins and partial replies", SocketSessionRecovery);
             Console.WriteLine("All C# SDK checks passed");
             return 0;
@@ -305,6 +305,7 @@ internal static partial class Program
     private sealed class Codec : IProtocolCodec
     {
         public Action Forgetting;
+        public Action<Packet> Decoding;
         private long packetId;
         public readonly ConcurrentDictionary<long, (string Name, IDictionary<string, object> Body)> Requests = new ConcurrentDictionary<long, (string, IDictionary<string, object>)>();
         private readonly ConcurrentDictionary<long, Packet> replies = new ConcurrentDictionary<long, Packet>();
@@ -321,7 +322,9 @@ internal static partial class Program
                 throw new InvalidDataException();
             }
 
-            return replies[BitConverter.ToInt64(bytes)];
+            var packet = replies[BitConverter.ToInt64(bytes)];
+            Decoding?.Invoke(packet);
+            return packet;
         }
         public void ForgetResponse(long session)
         {
@@ -341,9 +344,10 @@ internal static partial class Program
         public readonly ConcurrentQueue<long> Business = new ConcurrentQueue<long>();
         public Connection Current;
         public Action Connecting;
-        public Task ResumeSend, LoginSend;
+        public Task LoginSend, BusinessSend;
         public int Logins, Resumes;
         public volatile bool HoldBusiness, PushBeforeLogin, Replay, ReplayFirst, RejectResume, RejectLogin, IgnorePing, BadPingCount;
+        public bool HoldLoginReply;
         private long sent;
         public SessionClient Client(bool fastHeartbeat = false, int limit = 256, TimeSpan? reconnectDelay = null) => new SessionClient(new SessionOptions
         {
@@ -374,7 +378,8 @@ internal static partial class Program
                     Push(connection);
                 }
 
-                connection.Reply(id, new Dictionary<string, object> { ["code"] = RejectLogin ? 22L : 0L, ["rid"] = 1L, ["nonce"] = new byte[16] });
+                if (!HoldLoginReply)
+                    connection.Reply(id, new Dictionary<string, object> { ["code"] = RejectLogin ? 22L : 0L, ["rid"] = 1L, ["nonce"] = new byte[16] });
             }
             else if (request.Name == "login.resume")
             {
@@ -440,7 +445,7 @@ internal static partial class Program
         {
             long id = BitConverter.ToInt64(bytes);
             string name = server.Codec.Requests[id].Name;
-            Task continuation = name == "login.resume" ? server.ResumeSend : name == "login.login" ? server.LoginSend : null;
+            Task continuation = name == "login.login" ? server.LoginSend : name == "echo" ? server.BusinessSend : null;
             server.Send(this, id);
             return continuation ?? Task.CompletedTask;
         }

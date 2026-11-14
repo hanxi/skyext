@@ -118,15 +118,17 @@ internal static partial class Program
             first.Partial = second.Partial = true;
             int x = first.PartialReplies, y = second.PartialReplies;
             var pendingA = a.RequestAsync("echo"); var pendingB = b.RequestAsync("echo");
-            await Until(() => first.PartialReplies > x && second.PartialReplies > y);
+            await WaitSocketState(() => first.PartialReplies > x && second.PartialReplies > y,
+                a, b, "partial replies at cycle " + iteration);
             first.Available = second.Available = false;
             x = first.Rejected; y = second.Rejected;
             a.InvalidateNonce(); b.InvalidateNonce();
             a.Reconnect(); b.Reconnect();
-            await Until(() => first.Rejected >= x + 3 && second.Rejected >= y + 3);
+            await WaitSocketState(() => first.Rejected >= x + 3 && second.Rejected >= y + 3,
+                a, b, "rejected logins at cycle " + iteration);
             first.Partial = second.Partial = false;
             first.Available = second.Available = true;
-            await Until(() => a.Online && b.Online);
+            await WaitSocketState(() => a.Online && b.Online, a, b, "both online at cycle " + iteration);
             Check(await TestTasks.WaitAsync(pendingA, TimeSpan.FromSeconds(3)) == null &&
                 await TestTasks.WaitAsync(pendingB, TimeSpan.FromSeconds(3)) == null,
                 "full login ends the previous incarnation's pending calls");
@@ -138,5 +140,19 @@ internal static partial class Program
             !a.Diagnostics.Online && a.Diagnostics.PendingRequests == 0, "diagnostics observe fully drained close");
         Check(status.Online && !status.Closing, "diagnostics snapshots cannot change after capture");
         await first.Drain(); await second.Drain();
+    }
+    private static async Task WaitSocketState(Func<bool> ready, SessionClient first, SessionClient second, string label)
+    {
+        try { await Until(ready); }
+        catch (Exception error)
+        {
+            throw new Exception(label + "; first=" + SocketState(first) + "; second=" + SocketState(second), error);
+        }
+    }
+    private static string SocketState(SessionClient session)
+    {
+        var s = session.Diagnostics;
+        return s.Supervisor + "/" + s.Reader + "/" + s.Sender + " online=" + s.Online +
+            " cancelled=" + s.ConnectionCancelled + " pending=" + s.PendingRequests + " fault=" + s.SupervisorFault;
     }
 }

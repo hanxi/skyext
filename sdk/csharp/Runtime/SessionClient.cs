@@ -346,7 +346,11 @@ namespace Skyext.Client
                 {
                     if (current != null && !request.Completion.Task.IsCompleted)
                     {
-                        await Send(current, bytes).ConfigureAwait(false);
+                        // Completion owns reply/timeout/cancellation. Waiting
+                        // for a backpressured send here would prevent those
+                        // outcomes from ending the caller's wait. Send handles
+                        // its own failures and the connection owns its token.
+                        _ = Send(current, bytes);
                     }
 
                     return await request.Completion.Task.ConfigureAwait(false);
