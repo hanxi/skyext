@@ -66,11 +66,29 @@ namespace Skyext.Client
         private byte[] nonce;
         private bool online, started, closed;
         private Task run;
+        private volatile string supervisorStage = "created", readerStage = "idle", senderStage = "idle";
         private readonly TaskCompletionSource<bool> initial = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public event Action<SessionState> StateChanged;
         public event Action<string, Dictionary<string, object>> Push;
         public event Action<Exception> Error;
+
+        public SessionDiagnostics Diagnostics
+        {
+            get
+            {
+                lock (sync)
+                {
+                    return new SessionDiagnostics {
+                        Supervisor = supervisorStage, Reader = readerStage, Sender = senderStage,
+                        SupervisorTask = run?.Status.ToString() ?? "not-started",
+                        SupervisorFault = run?.Exception?.GetBaseException().GetType().Name,
+                        Online = online, Closing = closed, PendingRequests = pending.Count,
+                        ConnectionCancelled = connectionStop?.IsCancellationRequested ?? false,
+                    };
+                }
+            }
+        }
 
         public SessionClient(SessionOptions options)
         {
@@ -338,6 +356,7 @@ namespace Skyext.Client
         {
             try
             {
+                senderStage = "send-gate";
                 await sends.WaitAsync(stop.Token).ConfigureAwait(false);
                 try
                 {
@@ -351,12 +370,14 @@ namespace Skyext.Client
 
                         token = connectionStop.Token;
                     }
+                    senderStage = "send";
                     await current.SendAsync(bytes, token).ConfigureAwait(false);
                 }
                 finally { sends.Release(); }
             }
             catch (OperationCanceledException) { Drop(current); }
             catch (Exception ex) { Notify(() => Error?.Invoke(ex)); Drop(current); }
+            finally { senderStage = "idle"; }
         }
 
         private async Task Read(ITransportConnection current, CancellationToken cancellation)
@@ -365,7 +386,9 @@ namespace Skyext.Client
             {
                 while (!cancellation.IsCancellationRequested)
                 {
+                    readerStage = "receive";
                     var bytes = await current.ReceiveAsync(cancellation).ConfigureAwait(false);
+                    readerStage = "decode";
                     Packet packet = null;
                     lock (sync)
                     {
@@ -417,7 +440,7 @@ namespace Skyext.Client
                     Notify(() => Error?.Invoke(ex));
                 }
             }
-            finally { Drop(current); }
+            finally { readerStage = "drop"; Drop(current); readerStage = "idle"; }
         }
 
         private async Task<bool> Establish(CancellationToken cancellation)
@@ -543,6 +566,7 @@ namespace Skyext.Client
                 CancellationTokenSource cycle = null;
                 try
                 {
+                    supervisorStage = "resolve";
                     var endpoints = await options.ResolveEndpoints(stop.Token).ConfigureAwait(false);
                     foreach (var endpoint in endpoints)
                     {
@@ -551,6 +575,7 @@ namespace Skyext.Client
                             connect.CancelAfter(options.ConnectTimeout);
                             try
                             {
+                                supervisorStage = "connect";
                                 current = await options.Transport.ConnectAsync(endpoint, connect.Token).ConfigureAwait(false);
                                 break;
                             }
@@ -566,12 +591,14 @@ namespace Skyext.Client
                             connectionStop = cycle;
                         }
                         reader = Read(current, cycle.Token);
+                        supervisorStage = "establish";
                         bool success = await Establish(cycle.Token).ConfigureAwait(false);
                         initial.TrySetResult(success);
                         if (success)
                         {
                             Notify(() => StateChanged?.Invoke(SessionState.Online));
                             heartbeat = Heartbeat(current, cycle.Token);
+                            supervisorStage = "online";
                             await Task.WhenAny(reader, heartbeat).ConfigureAwait(false);
                         }
                     }
@@ -584,12 +611,15 @@ namespace Skyext.Client
                 catch (Exception ex) { initial.TrySetResult(false); Notify(() => Error?.Invoke(ex)); }
                 finally
                 {
+                    supervisorStage = "drop";
                     Drop(current);
+                    supervisorStage = "cancel-cycle";
                     cycle?.Cancel();
                     if (reader != null)
                     {
                         try
                         {
+                            supervisorStage = "drain-reader";
                             await reader.ConfigureAwait(false);
                         }
                         catch (OperationCanceledException) { }
@@ -599,6 +629,7 @@ namespace Skyext.Client
                     {
                         try
                         {
+                            supervisorStage = "drain-heartbeat";
                             await heartbeat.ConfigureAwait(false);
                         }
                         catch (OperationCanceledException) { }
@@ -610,11 +641,13 @@ namespace Skyext.Client
                 {
                     try
                     {
+                        supervisorStage = "reconnect-delay";
                         await wake.WaitAsync(options.ReconnectDelay, stop.Token).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) { }
                 }
             }
+            supervisorStage = "stopped";
             initial.TrySetResult(false);
         }
     }

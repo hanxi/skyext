@@ -8,7 +8,7 @@ using System.Threading.Tasks;
 using Skyext.Client;
 using Skyext.Generated;
 
-internal static class Program
+internal static partial class Program
 {
     private static void Check(bool ok, string message)
     {
@@ -246,6 +246,7 @@ internal static class Program
             });
             await Test("TCP transport framing, EOF, cancellation and disposal", TransportCases.RunAsync);
             await Test("TCP backpressure cancellation drains send and receive", TransportCases.RunBackpressuredSendAsync);
+            await Test("real TCP concurrent sessions recover through rejected logins and partial replies", SocketSessionRecovery);
             Console.WriteLine("All C# SDK checks passed");
             return 0;
         }
