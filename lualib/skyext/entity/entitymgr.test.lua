@@ -56,10 +56,10 @@ local function harness(opts)
     end
 
     local fake_db = {}
-    function fake_db.load(dbname, collection, key, id, handle, opts)
+    function fake_db.load(dbname, collection, key, id, handle, load_opts)
         record("load")
         h.load_handle = handle
-        h.load_opts = opts
+        h.load_opts = load_opts
         h.loads = (h.loads or 0) + 1
         if h.missing then
             return nil, "not found"
@@ -68,7 +68,7 @@ local function harness(opts)
         if h.on_load then
             h.on_load()
         end
-        return { rid = id, name = "before" }
+        return { rid = id, name = "before", operations = opts.operation_module and { pending_count = 0 } or nil }
     end
     function fake_db.save()
         record("save")
@@ -215,8 +215,9 @@ local function harness(opts)
     end
 
     local fake_timer = {}
-    function fake_timer.timeout(name, _, callback)
+    function fake_timer.timeout(name, seconds, callback)
         local timer = {
+            seconds = seconds,
             cancelled = false,
             fire = callback,
             cancel = function(self)
@@ -246,6 +247,7 @@ local function harness(opts)
         },
         ["skyext.entity.reliable_msg"] = fake_msg,
         ["skyext.entity.session"] = fake_session,
+        ["skyext.entity.operations"] = opts.operation_module,
     }
     local env = setmetatable({
         require = function(name)
@@ -300,6 +302,88 @@ local function count_of(events, value)
     end
     return count
 end
+
+local function operation_harness()
+    local h
+    local ops = {
+        validate = function() end,
+        run = function(entity, _, input)
+            entity.data.operations.pending_count = input.pending or 1
+            if input.fail then
+                error("commit unconfirmed")
+            end
+            return { accepted = true }, input.repeated or false
+        end,
+    }
+    function ops.flush(entity)
+        h.flushes = (h.flushes or 0) + 1
+        if h.flush_error then
+            error("dispatch unavailable")
+        end
+        entity.data.operations.pending_count = 0
+    end
+    function ops.start(entity)
+        entity:every("operations", 5, ops.flush)
+    end
+    h = harness({
+        no_modules = true,
+        operation_module = ops,
+        type_config = { db_name = "demo", db_coll = "role", id_field = "rid", operations_field = "operations" },
+    })
+    local ok, entity = h.mgr:ensure_loaded(7)
+    assert(ok)
+    return h, entity
+end
+
+t.describe("post-commit operation dispatch", function()
+    local READY = "entity_timer:role:7:operations-ready"
+    t.it("coalesces committed outboxes without delaying the return or resetting the scheduled dispatch", function()
+        local h, entity = operation_harness()
+        local result, repeated = entity:operation("one", {}, function() end)
+        t.expect({ result.accepted, repeated, h.flushes or 0 }).to.equal({ true, false, 0 })
+        local ready = h.timers[READY]
+        t.expect(ready ~= nil).to.equal(true)
+        t.expect(ready.seconds < 1).to.equal(true)
+        local _, duplicate = entity:operation("one", { repeated = true }, function() end)
+        t.expect(duplicate).to.equal(true)
+        t.expect(h.timers[READY] == ready).to.equal(true)
+        ready.fire()
+        t.expect({ h.flushes, entity.data.operations.pending_count }).to.equal({ 1, 0 })
+    end)
+    t.it("never schedules unconfirmed commits or operations with no pending effects", function()
+        local h, entity = operation_harness()
+        t.expect(pcall(entity.operation, entity, "failed", { fail = true }, function() end)).to.equal(false)
+        t.expect(h.timers[READY]).to.be_nil()
+        entity:operation("empty", { pending = 0 }, function() end)
+        t.expect(h.timers[READY]).to.be_nil()
+        t.expect(h.flushes or 0).to.equal(0)
+    end)
+    t.it("schedules a duplicate only after its uncertain commit is confirmed", function()
+        local h, entity = operation_harness()
+        t.expect(pcall(entity.operation, entity, "retry", { fail = true }, function() end)).to.equal(false)
+        t.expect(h.timers[READY]).to.be_nil()
+        local _, repeated = entity:operation("retry", { repeated = true }, function() end)
+        t.expect(repeated).to.equal(true)
+        t.expect(h.timers[READY] ~= nil).to.equal(true)
+    end)
+    t.it("keeps periodic recovery after a prompt dispatch fails", function()
+        local h, entity = operation_harness()
+        entity:operation("one", {}, function() end)
+        h.flush_error = true
+        h.timers[READY].fire()
+        t.expect(entity.data.operations.pending_count).to.equal(1)
+        h.flush_error = false
+        h.timers["entity_timer:role:7:operations"].fire()
+        t.expect({ h.flushes, entity.data.operations.pending_count }).to.equal({ 2, 0 })
+    end)
+    t.it("does not dispatch after losing the entity lease", function()
+        local h, entity = operation_harness()
+        entity:operation("one", {}, function() end)
+        entity.handle.valid = false
+        h.timers[READY].fire()
+        t.expect(h.flushes or 0).to.equal(0)
+    end)
+end)
 
 t.describe("entitymgr lease and delivery", function()
     t.it("loads modules in configured order and unloads in reverse order", function()

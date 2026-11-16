@@ -24,8 +24,8 @@ local function rpc(p, ...)
     return table.unpack(result, 2, result.n)
 end
 
-local function wait_for(predicate)
-    local deadline = skynet.now() + 2000
+local function wait_for(predicate, timeout_ticks)
+    local deadline = skynet.now() + (timeout_ticks or 2000)
     while skynet.now() < deadline do
         local ok, result = pcall(predicate)
         if ok and result then
@@ -180,6 +180,26 @@ t.describe("multi-node framework foundation", function()
         t.expect(pong.sent).to.equal(resumed.recv)
         socket.close(resumed.fd)
         socket.close(b.fd)
+
+        -- Fresh source/target entities ensure their five-second periodic timer
+        -- cannot explain this result. Poll only Mongo after sending the intent.
+        local prompt_source, prompt_target = second + 100001, second + 200001
+        while placement.select(nodes, prompt_source) ~= nodes[1] do
+            prompt_source = prompt_source + 1
+        end
+        while placement.select(nodes, prompt_target) ~= nodes[2] do
+            prompt_target = prompt_target + 1
+        end
+        t.expect(rpc(controls[2], "call", prompt_target, "snapshot").coins).to.equal(100)
+        t.expect(rpc(controls[2], "unload", prompt_target)).to.equal(true)
+        local began = skynet.now()
+        t.expect(rpc(controls[1], "call", prompt_source, "transfer_prompt", "prompt:1", prompt_target, 9)).to.equal(91)
+        wait_for(function()
+            return rpc(controls[2], "stored", prompt_target) == 109
+        end, 200)
+        t.expect(skynet.now() - began < 200).to.equal(true)
+        t.expect(rpc(controls[1], "call", prompt_source, "transfer_prompt", "prompt:1", prompt_target, 9)).to.equal(91)
+        t.expect(rpc(controls[2], "stored", prompt_target)).to.equal(109)
 
         local lease = rpc(controls[1], "lease")
         t.expect(rpc(controls[1], "call", first, "transfer", "transfer:1", second, 30)).to.equal(70)

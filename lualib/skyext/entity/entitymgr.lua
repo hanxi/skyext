@@ -69,7 +69,18 @@ function entity_methods:save()
 end
 
 function entity_methods:operation(key, input, callback)
-    return require("skyext.entity.operations").run(self, key, input, callback)
+    local operations = require "skyext.entity.operations"
+    local result, repeated = operations.run(self, key, input, callback)
+    local state = self.data[self.entity_mgr.type_config.operations_field]
+    if state.pending_count > 0 and not self.timers["operations-ready"] then
+        -- run has confirmed the commit. Coalesce dispatch on this entity's
+        -- queue without holding the caller through downstream storage I/O.
+        -- Periodic flush and offline scanning still recover failed/lost wakes.
+        self:after("operations-ready", 0.01, function(active)
+            operations.flush(active)
+        end)
+    end
+    return result, repeated
 end
 
 function entity_methods:cancel_timer(name)

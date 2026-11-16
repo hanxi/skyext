@@ -24,14 +24,21 @@ function M.handlers.watch(entity, key)
     channel.subscribe(entity, key)
 end
 
-function M.handlers.transfer(entity, key, target, amount)
-    entity:cancel_timer("operations")
+function M.handlers.transfer_prompt(entity, key, target, amount)
     return entity:operation(key, { target = target, amount = amount }, function(draft, tx, input)
         assert(draft.coins >= input.amount)
         draft.coins = draft.coins - input.amount
         tx.send("role", input.target, "credit", { input.amount })
         return draft.coins
     end)
+end
+
+function M.handlers.transfer(entity, key, target, amount)
+    entity:cancel_timer("operations")
+    local result = M.handlers.transfer_prompt(entity, key, target, amount)
+    -- Keep the original crash boundary after confirmation, before dispatch.
+    entity:cancel_timer("operations-ready")
+    return result
 end
 
 function M.operations.credit(draft, _, amount)
