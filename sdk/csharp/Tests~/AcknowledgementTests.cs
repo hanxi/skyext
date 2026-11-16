@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Skyext.Client;
@@ -7,6 +8,30 @@ internal static partial class Program
 {
     private static async Task AcknowledgementTests()
     {
+        await Test("accepted connections that close during resume retain the prior incarnation", async () =>
+        {
+            var server = new Server();
+            using var client = new SessionClient(CallbackOptions(server));
+            int relogins = 0;
+            client.StateChanged += state => { if (state == SessionState.Relogin) Interlocked.Increment(ref relogins); };
+            Check(await client.StartAsync(), "login");
+            server.Burst(8); await Until(() => client.Received == 8);
+            server.HoldBusiness = true;
+            var waiting = client.RequestAsync("echo");
+            await Until(() => server.Business.Count == 1);
+            server.BreakResume = true; client.Reconnect();
+            await Until(() => server.Resumes >= 3);
+            Check(server.Logins == 1 && relogins == 1 && client.Received == 8,
+                "transport loss cannot initiate a full login on a closed connection");
+            Check(!waiting.IsCompleted, "business waiting survives failed resume transports");
+            server.HoldBusiness = false;
+            server.BreakResume = false;
+            await Until(() => client.Online);
+            Check((await waiting).Integer("ok") == 1 && server.Logins == 1 && client.Received == 9,
+                "restored gateway resumes the original nonce and counter");
+            Check(server.Business.Count == 2 && server.Business.Distinct().Count() == 1, "pending business is resent with its original id");
+            await client.CloseAsync();
+        });
         await Test("passive packet bursts acknowledge before the idle heartbeat", async () =>
         {
             var server = new Server();

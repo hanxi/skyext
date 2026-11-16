@@ -61,7 +61,9 @@ class FakeConn implements TransportConn {
         if (!this.open) {
             throw new Error("connection closed");
         }
-        this.h.writes.push({ conn: this, packet: JSON.parse(toText(bytes)) as FakePacket });
+        const packet = JSON.parse(toText(bytes)) as FakePacket;
+        this.h.writes.push({ conn: this, packet });
+        if (this.h.breakResume && packet.name === "login.resume") this.fireClosed();
     }
 
     close(): void {
@@ -98,6 +100,7 @@ interface Harness {
     states: string[];
     pushes: { name: string; args?: ProtoArgs }[];
     connectFail: boolean;
+    breakResume: boolean;
     loginParam: LoginParamStub;
     session: SessionClient;
     current(): FakeConn;
@@ -202,6 +205,30 @@ describe("client.session burst acknowledgements", () => {
     const burst = (h: Harness, count: number, padding = 0) => {
         for (let i = 0; i < count; i++) h.pushMsg("notice", { data: "x".repeat(padding) });
     };
+
+    test("accepted connections closing during resume preserve the incarnation", async () => {
+        const h = harness(15_000);
+        try {
+            await h.login(); burst(h, 8);
+            let answered = false;
+            const waiting = h.session.call("inventory.consume").then(value => { answered = true; return value; });
+            const original = h.sent("inventory.consume").reqId!;
+            h.breakResume = true; h.session.reconnect();
+            for (let i = 0; i < 100 && h.writes.filter(w => w.packet.name === "login.resume").length < 3; i++) await sleep(10);
+            expect(h.writes.filter(w => w.packet.name === "login.resume").length).toBeGreaterThanOrEqual(3);
+            expect(h.states.filter(s => s === "relogin")).toHaveLength(1);
+            expect(h.session.recv).toBe(8); expect(h.session.nonce).toBe("n1");
+            expect(answered).toBe(false);
+            h.breakResume = false;
+            for (let i = 0; i < 100 && !(h.current().open && h.last()?.name === "login.resume"); i++) await sleep(5);
+            expect(h.current().open).toBe(true);
+            h.reply(h.sent("login.resume").reqId!, { code: ErrCode.OK, nonce: "n2", sent: 8 });
+            await h.settle(); expect(h.session.online).toBe(true); expect(h.session.recv).toBe(8);
+            expect(h.writes.filter(w => w.packet.name === "login.login")).toHaveLength(1);
+            expect(h.sent("inventory.consume").reqId).toBe(original);
+            h.reply(original, { code: 0 }); expect(await waiting).toEqual({ code: 0 }); expect(h.session.recv).toBe(9);
+        } finally { h.session.close(); }
+    });
 
     test("passive packets advance the default idle heartbeat without a pong loop", async () => {
         const h = harness(15_000);

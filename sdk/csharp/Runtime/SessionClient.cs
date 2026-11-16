@@ -552,7 +552,10 @@ namespace Skyext.Client
             }
             lock (sync)
             {
-                if (nonceVersion != version) return false;
+                // An accepted socket may close before the resume reply (e.g. a
+                // forwarding endpoint whose upstream is down). Retry on a new
+                // connection; never discard the incarnation on a dead one.
+                if (connection == null || cancellation.IsCancellationRequested || nonceVersion != version) return false;
                 nonce = null;
                 received = 0;
                 receivedBytes = 0;

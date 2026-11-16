@@ -138,7 +138,7 @@ function M.new(conf)
         conf = conf,
         transport = transport,
         ping_interval = conf.ping_interval or 15,
-        -- 连发几次 ping 收不到响应就判定连接已死。15s * 2 = 30s
+        -- 连续几次 ping 等待响应超时就判定连接已死。
         ping_tolerance = conf.ping_tolerance or 2,
         reconnect_delay = conf.reconnect_delay or 1,
         handshake_timeout = conf.handshake_timeout or 5,
@@ -316,6 +316,7 @@ function Session:try_resume()
     if not self.nonce or not self.rid then
         return false
     end
+    local conn = self.conn
     -- Resume acknowledges this prefix; replay received during the wait stays pending.
     self:mark_progress()
     local resp =
@@ -325,6 +326,9 @@ function Session:try_resume()
         return false
     end
     self.nonce = resp.nonce
+    if self.closed or self.conn ~= conn then
+        return false
+    end
     self.online = true
     if self:progress_due() then
         skynet.wakeup(self.progress_wait)
@@ -373,6 +377,11 @@ function Session:establish()
     skynet.wakeup(self) -- 收包协程可能正挂着等连接
     if self:try_resume() then
         return true
+    end
+    -- Accepted forwarding sockets can close while their upstream is down.
+    -- Preserve the incarnation instead of attempting login on a dead connection.
+    if self.closed or self.conn ~= conn then
+        return false
     end
     self:notify_state("relogin")
     if self:do_login() then

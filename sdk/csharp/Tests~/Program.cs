@@ -406,7 +406,7 @@ internal static partial class Program
         public Task LoginSend, BusinessSend;
         public int Logins, Resumes, Pings, BurstBeforeLogin;
         public long Acked, LastPing;
-        public volatile bool HoldBusiness, PushBeforeLogin, Replay, ReplayFirst, RejectResume, RejectLogin, IgnorePing, BadPingCount;
+        public volatile bool HoldBusiness, PushBeforeLogin, Replay, ReplayFirst, RejectResume, RejectLogin, IgnorePing, BadPingCount, BreakResume;
         public bool HoldLoginReply;
         private long sent;
         public SessionClient Client(bool fastHeartbeat = false, int limit = 256, TimeSpan? reconnectDelay = null) => new SessionClient(new SessionOptions
@@ -445,6 +445,7 @@ internal static partial class Program
             else if (request.Name == "login.resume")
             {
                 Interlocked.Increment(ref Resumes);
+                if (BreakResume) { connection.Dispose(); return; }
                 if (Replay && ReplayFirst)
                 {
                     Push(connection);

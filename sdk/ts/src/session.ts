@@ -324,6 +324,7 @@ export class SessionClient {
         if (this._nonce == null || this._rid == null) {
             return false;
         }
+        const conn = this.conn;
         // Resume itself acknowledges this prefix; later replay remains pending.
         this.markProgress();
         const resp = await this.request<HandshakeResp>(
@@ -336,6 +337,7 @@ export class SessionClient {
             return false;
         }
         this._nonce = resp.nonce; // 轮换后的新凭据
+        if (this.closed || this.conn !== conn) return false;
         this._online = true;
         if (this.progressDue()) this.progressWake?.();
         // resp.sent 是服务端已发出的包数，(recv, sent] 这些包正在重放过来，
@@ -418,6 +420,9 @@ export class SessionClient {
         if (await this.tryResume()) {
             return true;
         }
+        // A forwarding endpoint may accept and immediately close while its
+        // upstream is down. Keep the incarnation until a live handshake fails.
+        if (this.closed || this.conn !== c) return false;
         this.notifyState("relogin");
         if (await this.doLogin()) {
             return true;

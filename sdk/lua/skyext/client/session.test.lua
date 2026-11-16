@@ -33,6 +33,9 @@ local function harness()
         write = function(id, pack, fmt)
             t.expect(fmt).to.equal("binary")
             h.writes[#h.writes + 1] = { id = id, pack = pack }
+            if h.break_resume and pack.name == "login.resume" then
+                h.open[id] = nil
+            end
         end,
         -- 阻塞到有包或连接关闭。关闭时抛错，和 skynet 的真实行为一致
         read = function(id)
@@ -191,6 +194,57 @@ local function harness()
 end
 
 t.describe("client.session burst acknowledgements", function()
+    t.it("accepted connections closing during resume preserve the incarnation", function()
+        local h = harness()
+        local s = h.login()
+        h.burst(8)
+        local answered, result = false, nil
+        skynet.fork(function()
+            result = s:call("inventory.consume")
+            answered = true
+        end)
+        h.settle()
+        local original = h.sent("inventory.consume").req_id
+        h.break_resume = true
+        s:reconnect()
+        for _ = 1, 6 do
+            h.settle()
+        end
+        local attempts, relogins = 0, 0
+        for _, write in ipairs(h.writes) do
+            if write.pack.name == "login.resume" then
+                attempts = attempts + 1
+            end
+        end
+        for _, state in ipairs(h.states) do
+            if state == "relogin" then
+                relogins = relogins + 1
+            end
+        end
+        t.expect(attempts >= 3).to.equal(true)
+        t.expect(relogins).to.equal(1)
+        t.expect(s.recv).to.equal(8)
+        t.expect(s.nonce).to.equal("n1")
+        t.expect(answered).to.equal(false)
+        h.break_resume = false
+        for _ = 1, 100 do
+            if h.open[h.conn_id] and h.last().pack.name == "login.resume" then
+                break
+            end
+            skynet.sleep(1)
+        end
+        t.expect(h.open[h.conn_id]).to.equal(true)
+        h.reply(h.sent("login.resume").req_id, { code = errcode.OK, nonce = "n2", sent = 8 })
+        t.expect(s.online).to.equal(true)
+        t.expect(s.recv).to.equal(8)
+        t.expect(h.sent("inventory.consume").req_id).to.equal(original)
+        h.reply(original, { code = 0 })
+        t.expect(answered).to.equal(true)
+        t.expect(result.code).to.equal(0)
+        t.expect(s.recv).to.equal(9)
+        s:close()
+    end)
+
     t.it("passive packets advance the default idle heartbeat without a pong loop", function()
         local h = harness()
         local s = h.login()
