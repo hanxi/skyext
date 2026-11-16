@@ -342,6 +342,8 @@ internal static partial class Program
                 Check(!await starting && server.Logins == 0, "closed supervisor never connects from late endpoints");
                 stalled.TrySetResult(new[] { new Uri("tcp://unused:1") });
             });
+            await Test("reconnect does not wait for a disposed transport's cancelled receive", ReconnectStalledReceive);
+            await Test("close does not wait for a disposed transport's cancelled receive", CloseStalledReceive);
             Console.WriteLine("All C# SDK checks passed");
             return 0;
         }
@@ -479,6 +481,15 @@ internal static partial class Program
         private readonly object sync = new object();
         private TaskCompletionSource<byte[]> reader;
         private bool closed;
+        public volatile bool IgnoreReceiveCancellationAndDisposal;
+        public int Disposals, ReadsFinished;
+        public bool HasPendingRead { get { lock (sync) return reader != null; } }
+        public void FailRead(Exception error)
+        {
+            TaskCompletionSource<byte[]> waiting;
+            lock (sync) { waiting = reader; reader = null; }
+            waiting?.TrySetException(error);
+        }
         public Connection(Server server)
         {
             this.server = server;
@@ -512,8 +523,12 @@ internal static partial class Program
                 if (queue.TryDequeue(out var bytes)) return bytes;
                 reader = waiting = new TaskCompletionSource<byte[]>();
             }
-            using (cancellation.Register(() => waiting.TrySetCanceled()))
-                return await waiting.Task.ConfigureAwait(false);
+            try
+            {
+                using (cancellation.Register(() => { if (!IgnoreReceiveCancellationAndDisposal) waiting.TrySetCanceled(); }))
+                    return await waiting.Task.ConfigureAwait(false);
+            }
+            finally { Interlocked.Increment(ref ReadsFinished); }
         }
         public void Dispose()
         {
@@ -521,8 +536,9 @@ internal static partial class Program
             lock (sync)
             {
                 closed = true;
-                waiting = reader;
-                reader = null;
+                Interlocked.Increment(ref Disposals);
+                waiting = IgnoreReceiveCancellationAndDisposal ? null : reader;
+                if (!IgnoreReceiveCancellationAndDisposal) reader = null;
             }
             waiting?.TrySetException(new EndOfStreamException());
         }

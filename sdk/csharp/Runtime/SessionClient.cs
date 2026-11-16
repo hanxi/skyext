@@ -393,7 +393,7 @@ namespace Skyext.Client
                 while (!cancellation.IsCancellationRequested)
                 {
                     readerStage = "receive";
-                    var bytes = await current.ReceiveAsync(cancellation).ConfigureAwait(false);
+                    var bytes = await AwaitOperation(current.ReceiveAsync(cancellation), cancellation).ConfigureAwait(false);
                     readerStage = "decode";
                     Packet packet = null;
                     lock (sync)
@@ -449,9 +449,9 @@ namespace Skyext.Client
             finally { readerStage = "drop"; Drop(current); readerStage = "idle"; }
         }
 
-        private static async Task<T> AwaitCallback<T>(Task<T> task, CancellationToken cancellation)
+        private static async Task<T> AwaitOperation<T>(Task<T> task, CancellationToken cancellation)
         {
-            if (task == null) throw new InvalidOperationException("Session callback returned no task");
+            if (task == null) throw new InvalidOperationException("Session operation returned no task");
             var cancelled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             using (cancellation.Register(() => cancelled.TrySetResult(true)))
             {
@@ -535,7 +535,7 @@ namespace Skyext.Client
                 FailPending(false);
             }
             Notify(() => StateChanged?.Invoke(SessionState.Relogin));
-            var parameters = await AwaitCallback(options.LoginParameters(cancellation), cancellation).ConfigureAwait(false);
+            var parameters = await AwaitOperation(options.LoginParameters(cancellation), cancellation).ConfigureAwait(false);
             if (parameters == null)
             {
                 return false;
@@ -600,7 +600,7 @@ namespace Skyext.Client
                 try
                 {
                     supervisorStage = "resolve";
-                    var endpoints = await AwaitCallback(options.ResolveEndpoints(stop.Token), stop.Token).ConfigureAwait(false);
+                    var endpoints = await AwaitOperation(options.ResolveEndpoints(stop.Token), stop.Token).ConfigureAwait(false);
                     foreach (var endpoint in endpoints)
                     {
                         using (var connect = CancellationTokenSource.CreateLinkedTokenSource(stop.Token))
