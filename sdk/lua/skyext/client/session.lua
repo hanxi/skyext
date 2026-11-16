@@ -148,6 +148,10 @@ function M.new(conf)
         rid = nil,
         nonce = nil,
         recv = 0, -- 已收到的计数内下行包数，必须和服务端的 sent 严格相等
+        received_bytes = 0,
+        ping_received = 0,
+        ping_bytes = 0,
+        progress_wait = {},
         -- 只在这里置 0。重连、续接、完整重登都不重置，见义务 1
         next_req_id = 0,
         pending = {}, -- request id -> { name, param, co, response, answered }
@@ -215,19 +219,36 @@ local function answer(p, response)
     end
 end
 
+function Session:progress_due()
+    return self.recv - self.ping_received >= 16 or self.received_bytes - self.ping_bytes >= 8192
+end
+
+function Session:count_received(bytes)
+    self.recv = self.recv + 1
+    self.received_bytes = self.received_bytes + #bytes
+    if self.online and self:progress_due() then
+        skynet.wakeup(self.progress_wait)
+    end
+end
+
+function Session:mark_progress()
+    self.ping_received = self.recv
+    self.ping_bytes = self.received_bytes
+end
+
 function Session:handle(bytes)
     local host = packer()
     local ok, msg_type, a, b = pcall(host.dispatch, host, bytes)
     if not ok then
         -- 解不开码的包也要计数：服务端发出时计了数，这里漏数一个，recv 就
         -- 永久落后 sent 一位，ping 对账必然错位（义务 2）
-        self.recv = self.recv + 1
+        self:count_received(bytes)
         log.error("client dispatch failed", "err", msg_type)
         return
     end
     if msg_type == "REQUEST" then
         -- 服务端推送，计数内
-        self.recv = self.recv + 1
+        self:count_received(bytes)
         if self.conf.on_push then
             local pushed, err = pcall(self.conf.on_push, a, b)
             if not pushed then
@@ -245,13 +266,13 @@ function Session:handle(bytes)
         -- 一个，recv 就永久落后 sent 一位，而且不报错。
         -- 丢掉的这份一定是计数内的：握手类请求的 pending 条目在 resend_pending /
         -- fail_pending 里已经显式清过，而它们的响应从不进重放缓冲，不可能被重放
-        self.recv = self.recv + 1
+        self:count_received(bytes)
         log.info("client dropped a duplicate response", "req_id", req_id, "recv", self.recv)
         return
     end
     self.pending[req_id] = nil
     if not UNCOUNTED_RESPONSE[p.name] then
-        self.recv = self.recv + 1
+        self:count_received(bytes)
     end
     p.received = self.recv
     answer(p, response)
@@ -295,6 +316,8 @@ function Session:try_resume()
     if not self.nonce or not self.rid then
         return false
     end
+    -- Resume acknowledges this prefix; replay received during the wait stays pending.
+    self:mark_progress()
     local resp =
         self:request("login.resume", { rid = self.rid, nonce = self.nonce, recv = self.recv }, self.handshake_timeout)
     if not resp or resp.code ~= errcode.OK then
@@ -303,6 +326,9 @@ function Session:try_resume()
     end
     self.nonce = resp.nonce
     self.online = true
+    if self:progress_due() then
+        skynet.wakeup(self.progress_wait)
+    end
     -- resp.sent 是服务端已发出的包数，(recv, sent] 这些包正在重放过来，收到就自然对上；
     -- 响应和重放之间没有顺序保证，这里不能等、也不用等
     log.info("resumed", "recv", self.recv, "server_sent", resp.sent)
@@ -317,6 +343,8 @@ function Session:do_login()
         return false
     end
     self.recv = 0
+    self.received_bytes = 0
+    self:mark_progress()
     self:fail_pending()
     local resp = self:request("login.login", param, self.handshake_timeout)
     if not resp or resp.code ~= errcode.OK then
@@ -327,6 +355,9 @@ function Session:do_login()
     self.rid = resp.rid
     self.nonce = resp.nonce
     self.online = true
+    if self:progress_due() then
+        skynet.wakeup(self.progress_wait)
+    end
     self:notify_state("online")
     return true
 end
@@ -362,7 +393,7 @@ function Session:reader()
             -- 收包协程死了整个会话就哑了（没人收响应，续接和重登都会超时），
             -- 所以这里必须兜住
             local ok, bytes = pcall(self.transport.read, conn)
-            if ok and bytes then
+            if ok and bytes and self.conn == conn then
                 self:handle(bytes)
             else
                 self:drop(conn)
@@ -385,11 +416,16 @@ end
 function Session:heartbeat()
     local misses = 0
     while not self.closed do
-        skynet.sleep(self.ping_interval * 100)
-        if self.online then
+        if not self.online or not self:progress_due() then
+            skynet.sleep(self.ping_interval * 100, self.progress_wait)
+        end
+        if self.online and not self.closed then
             local conn = self.conn
-            local resp, received = self:request("login.ping", { recv = self.recv }, self.ping_interval)
-            if resp then
+            self:mark_progress()
+            local resp, received = self:request("login.ping", { recv = self.recv }, self.handshake_timeout)
+            if self.conn ~= conn or not self.online then
+                misses = 0
+            elseif resp then
                 misses = 0
                 -- 隐式计数唯一的对账点。对不上说明两端已经错位，继续跑下去只会把
                 -- 错位的数据当正常数据用，不如立刻断开重来
@@ -441,6 +477,7 @@ function Session:close()
         self.transport.close(conn)
     end
     skynet.wakeup(self)
+    skynet.wakeup(self.progress_wait)
 end
 
 return M

@@ -63,11 +63,32 @@ namespace Skyext.Client
         private ITransportConnection connection;
         private CancellationTokenSource connectionStop;
         private long nextRequest, received, roleId, nonceVersion;
+        private long receivedBytes, pingReceived, pingBytes;
+        private TaskCompletionSource<bool> progress = NewProgress();
         private byte[] nonce;
         private bool online, started, closed;
         private Task run;
         private volatile string supervisorStage = "created", readerStage = "idle", senderStage = "idle";
         private readonly TaskCompletionSource<bool> initial = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        private static TaskCompletionSource<bool> NewProgress() =>
+            new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        // Called under sync. Control replies do not consume replay capacity.
+        private void CountReceived(int bytes)
+        {
+            ++received;
+            receivedBytes += bytes;
+            if (received - pingReceived >= 16 || receivedBytes - pingBytes >= 8192)
+                progress.TrySetResult(true);
+        }
+
+        private void MarkProgress()
+        {
+            pingReceived = received;
+            pingBytes = receivedBytes;
+            progress = NewProgress();
+        }
 
         public event Action<SessionState> StateChanged;
         public event Action<string, Dictionary<string, object>> Push;
@@ -407,22 +428,22 @@ namespace Skyext.Client
                         {
                             packet = options.Codec.Decode(bytes);
                         }
-                        catch { ++received; continue; }
+                        catch { CountReceived(bytes.Length); continue; }
                         if (packet == null)
                         {
-                            ++received;
+                            CountReceived(bytes.Length);
                             continue;
                         }
                         if (packet.IsRequest)
                         {
-                            ++received;
+                            CountReceived(bytes.Length);
                         }
                         else
                         {
                             bool control = controls.Remove(packet.Session);
                             if (!control)
                             {
-                                ++received;
+                                CountReceived(bytes.Length);
                             }
 
                             if (pending.TryGetValue(packet.Session, out var item))
@@ -479,6 +500,8 @@ namespace Skyext.Client
                 savedRole = roleId;
                 savedReceived = received;
                 version = nonceVersion;
+                // Resume acknowledges this exact prefix; later replay keeps its wake.
+                MarkProgress();
             }
             if (savedNonce != null)
             {
@@ -532,6 +555,8 @@ namespace Skyext.Client
                 if (nonceVersion != version) return false;
                 nonce = null;
                 received = 0;
+                receivedBytes = 0;
+                MarkProgress();
                 FailPending(false);
             }
             Notify(() => StateChanged?.Invoke(SessionState.Relogin));
@@ -563,11 +588,22 @@ namespace Skyext.Client
             int missed = 0;
             while (!cancellation.IsCancellationRequested)
             {
-                await Task.Delay(options.PingInterval, cancellation).ConfigureAwait(false);
+                Task signal;
+                lock (sync) { signal = progress.Task; }
+                using (var timer = CancellationTokenSource.CreateLinkedTokenSource(cancellation))
+                {
+                    var idle = Task.Delay(options.PingInterval, timer.Token);
+                    await Task.WhenAny(idle, signal).ConfigureAwait(false);
+                    timer.Cancel();
+                }
+                cancellation.ThrowIfCancellationRequested();
                 long count;
                 lock (sync)
                 {
+                    if (connection != current || !online) return;
                     count = received;
+                    // One in-flight ping; arrivals during it coalesce into the next wake.
+                    MarkProgress();
                 }
 
                 var reply = await Request("login.ping", new Dictionary<string, object> { ["recv"] = count }, options.HandshakeTimeout, cancellation).ConfigureAwait(false);

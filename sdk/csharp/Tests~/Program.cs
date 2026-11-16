@@ -45,6 +45,7 @@ internal static partial class Program
                 await E2e(args[1], args.Length > 2 && args[2] == "ws");
                 return 0;
             }
+            await AcknowledgementTests();
             await Test("Generated DTO adapters preserve Lua values and field absence", () =>
             {
                 var codec = new SprotoCodec(Hex("schema.hex"), "package");
@@ -373,7 +374,7 @@ internal static partial class Program
         }
         public Packet Decode(byte[] bytes)
         {
-            if (bytes.Length != 8)
+            if (bytes.Length < 8)
             {
                 throw new InvalidDataException();
             }
@@ -386,12 +387,14 @@ internal static partial class Program
         {
             Forgetting?.Invoke();
         }
-        public byte[] Response(long id, Dictionary<string, object> body, bool push = false)
+        public byte[] Response(long id, Dictionary<string, object> body, bool push = false, int padding = 0)
         {
             long n = Interlocked.Increment(ref packetId);
             // Public packet construction is useful to platform codec adapters too.
             replies[n] = new Packet { Session = id, Body = body, IsRequest = push, Name = push ? "notice" : null };
-            return BitConverter.GetBytes(n);
+            var bytes = new byte[8 + padding];
+            BitConverter.GetBytes(n).CopyTo(bytes, 0);
+            return bytes;
         }
     }
     private sealed class Server : ITransport
@@ -401,7 +404,8 @@ internal static partial class Program
         public Connection Current;
         public Action Connecting;
         public Task LoginSend, BusinessSend;
-        public int Logins, Resumes;
+        public int Logins, Resumes, Pings, BurstBeforeLogin;
+        public long Acked, LastPing;
         public volatile bool HoldBusiness, PushBeforeLogin, Replay, ReplayFirst, RejectResume, RejectLogin, IgnorePing, BadPingCount;
         public bool HoldLoginReply;
         private long sent;
@@ -433,6 +437,7 @@ internal static partial class Program
                 {
                     Push(connection);
                 }
+                for (int i = 0; i < BurstBeforeLogin; ++i) Push(connection);
 
                 if (!HoldLoginReply)
                     connection.Reply(id, new Dictionary<string, object> { ["code"] = RejectLogin ? 22L : 0L, ["rid"] = 1L, ["nonce"] = new byte[16] });
@@ -453,6 +458,9 @@ internal static partial class Program
             }
             else if (request.Name == "login.ping")
             {
+                Interlocked.Exchange(ref Acked, request.Body.Integer("recv"));
+                Interlocked.Exchange(ref LastPing, id);
+                Interlocked.Increment(ref Pings);
                 if (!IgnorePing)
                 {
                     connection.Reply(id, new Dictionary<string, object> { ["sent"] = BadPingCount ? 1000L : Interlocked.Read(ref sent) });
@@ -473,6 +481,15 @@ internal static partial class Program
             Interlocked.Increment(ref sent);
             connection.Raw(Codec.Response(0, new Dictionary<string, object>(), true));
         }
+        public void Burst(int count, int padding = 0)
+        {
+            for (int i = 0; i < count; ++i)
+            {
+                Interlocked.Increment(ref sent);
+                Current.Raw(Codec.Response(0, new Dictionary<string, object>(), true, padding));
+            }
+        }
+        public void Pong(long id) => Current.Reply(id, new Dictionary<string, object> { ["sent"] = Interlocked.Read(ref sent) });
     }
     private sealed class Connection : ITransportConnection
     {

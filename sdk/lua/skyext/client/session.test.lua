@@ -135,6 +135,30 @@ local function harness()
         h.settle()
     end
 
+    function h.burst(count, padding)
+        for _ = 1, count do
+            table.insert(
+                h.inbox[h.conn_id],
+                setmetatable({ kind = "REQUEST", name = "notice", body = {} }, {
+                    __len = function()
+                        return padding or 8
+                    end,
+                })
+            )
+        end
+        h.settle()
+    end
+
+    function h.pings()
+        local count = 0
+        for _, write in ipairs(h.writes) do
+            if write.pack.name == "login.ping" then
+                count = count + 1
+            end
+        end
+        return count
+    end
+
     -- 起会话并应答它的 login。start 会阻塞在握手上，所以放进 fork 里
     function h.login(nonce)
         skynet.fork(function()
@@ -165,6 +189,105 @@ local function harness()
 
     return h
 end
+
+t.describe("client.session burst acknowledgements", function()
+    t.it("passive packets advance the default idle heartbeat without a pong loop", function()
+        local h = harness()
+        local s = h.login()
+        h.burst(16)
+        t.expect(h.pings()).to.equal(1)
+        t.expect(h.sent("login.ping").args.recv).to.equal(16)
+        h.reply(h.sent("login.ping").req_id, { sent = 16 })
+        t.expect(h.pings()).to.equal(1)
+        t.expect(s.recv).to.equal(16)
+        s:close()
+    end)
+
+    t.it("wire bytes advance the heartbeat below the packet threshold", function()
+        local h = harness()
+        local s = h.login()
+        h.burst(4, 2048)
+        t.expect(h.pings()).to.equal(1)
+        t.expect(h.sent("login.ping").args.recv).to.equal(4)
+        s:close()
+    end)
+
+    t.it("progress coalesces behind one in-flight ping", function()
+        local h = harness()
+        h.session.handshake_timeout = 1
+        local s = h.login()
+        h.burst(16)
+        t.expect(h.pings()).to.equal(1)
+        local first = h.sent("login.ping").req_id
+        h.burst(32)
+        t.expect(h.pings()).to.equal(1)
+        h.reply(first, { sent = 48 })
+        t.expect(h.pings()).to.equal(2)
+        t.expect(h.sent("login.ping").args.recv).to.equal(48)
+        h.reply(h.sent("login.ping").req_id, { sent = 48 })
+        t.expect(h.pings()).to.equal(2)
+        s:close()
+    end)
+
+    t.it("resume acknowledges its prefix and retains the receive count", function()
+        local h = harness()
+        local s = h.login()
+        h.burst(8)
+        h.drop_and_resume({ code = errcode.OK, nonce = "n2", sent = 8 })
+        h.burst(8)
+        t.expect(h.pings()).to.equal(0)
+        h.burst(8)
+        t.expect(h.sent("login.ping").args.recv).to.equal(24)
+        s:close()
+    end)
+
+    t.it("full login resets byte and packet acknowledgement progress", function()
+        local h = harness()
+        local s = h.login()
+        h.burst(8)
+        s.nonce = nil
+        s:reconnect()
+        h.settle()
+        h.reply(h.sent("login.login").req_id, { code = errcode.OK, rid = 1, nonce = "n2" })
+        t.expect(s.recv).to.equal(0)
+        h.burst(16)
+        t.expect(h.sent("login.ping").args.recv).to.equal(16)
+        s:close()
+    end)
+
+    t.it("early login pushes retain their acknowledgement wake", function()
+        local h = harness()
+        h.session.handshake_timeout = 1
+        skynet.fork(function()
+            h.started = h.session:start()
+        end)
+        h.settle()
+        h.burst(16)
+        h.reply(h.sent("login.login").req_id, { code = errcode.OK, rid = 1, nonce = "n1" })
+        t.expect(h.started).to.equal(true)
+        t.expect(h.sent("login.ping").args.recv).to.equal(16)
+        h.session:close()
+    end)
+
+    t.it("an early pong still validates its captured downstream count", function()
+        local h = harness()
+        local s = h.login()
+        h.burst(16)
+        h.reply(h.sent("login.ping").req_id, { sent = 999 })
+        t.expect(s.nonce).to.be_nil()
+        t.expect(h.last().pack.name).to.equal("login.login")
+        s:close()
+    end)
+
+    t.it("closing cancels the under-budget acknowledgement wait", function()
+        local h = harness()
+        local s = h.login()
+        h.burst(8)
+        s:close()
+        h.settle()
+        t.expect(h.pings()).to.equal(0)
+    end)
+end)
 
 t.describe("client.session 登录", function()
     t.it("登录成功后记下凭据，下行计数从 0 开始", function()

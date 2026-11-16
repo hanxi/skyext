@@ -197,6 +197,92 @@ function harness(pingIntervalMs = 60_000): Harness {
 
 // ------------------------------------------------------------------- 用例
 
+describe("client.session burst acknowledgements", () => {
+    const pings = (h: Harness) => h.writes.filter(w => w.packet.name === "login.ping");
+    const burst = (h: Harness, count: number, padding = 0) => {
+        for (let i = 0; i < count; i++) h.pushMsg("notice", { data: "x".repeat(padding) });
+    };
+
+    test("passive packets advance the default idle heartbeat without a pong loop", async () => {
+        const h = harness(15_000);
+        try {
+            await h.login(); burst(h, 16); await h.settle();
+            expect(pings(h)).toHaveLength(1);
+            expect(h.sent("login.ping").body?.recv).toBe(16);
+            h.reply(h.sent("login.ping").reqId!, { sent: 16 });
+            await h.settle(); expect(pings(h)).toHaveLength(1); expect(h.session.recv).toBe(16);
+        } finally { h.session.close(); }
+    });
+
+    test("wire bytes advance the heartbeat below the packet threshold", async () => {
+        const h = harness(15_000);
+        try {
+            await h.login(); burst(h, 4, 2048); await h.settle();
+            expect(pings(h)).toHaveLength(1); expect(h.sent("login.ping").body?.recv).toBe(4);
+        } finally { h.session.close(); }
+    });
+
+    test("progress coalesces behind one in-flight ping", async () => {
+        const h = harness(15_000);
+        try {
+            await h.login(); burst(h, 16); await h.settle();
+            expect(pings(h)).toHaveLength(1); const first = h.sent("login.ping").reqId!;
+            burst(h, 32); await h.settle(); expect(pings(h)).toHaveLength(1);
+            h.reply(first, { sent: 48 }); await h.settle();
+            expect(pings(h)).toHaveLength(2); expect(h.sent("login.ping").body?.recv).toBe(48);
+            h.reply(h.sent("login.ping").reqId!, { sent: 48 }); await h.settle();
+            expect(pings(h)).toHaveLength(2);
+        } finally { h.session.close(); }
+    });
+
+    test("resume acknowledges its prefix and retains the receive count", async () => {
+        const h = harness(15_000);
+        try {
+            await h.login(); burst(h, 8);
+            await h.dropAndResume({ code: ErrCode.OK, nonce: "n2", sent: 8 });
+            burst(h, 8); await h.settle(); expect(pings(h)).toHaveLength(0);
+            burst(h, 8); await h.settle(); expect(h.sent("login.ping").body?.recv).toBe(24);
+            expect(h.writes.filter(w => w.packet.name === "login.login")).toHaveLength(1);
+        } finally { h.session.close(); }
+    });
+
+    test("full login resets byte and packet acknowledgement progress", async () => {
+        const h = harness(15_000);
+        try {
+            await h.login(); burst(h, 8); h.session.invalidateNonce(); h.session.reconnect();
+            await h.settle(); h.reply(h.sent("login.login").reqId!, { code: ErrCode.OK, rid: 1, nonce: "n2" });
+            await h.settle(); expect(h.session.recv).toBe(0);
+            burst(h, 16); await h.settle(); expect(h.sent("login.ping").body?.recv).toBe(16);
+        } finally { h.session.close(); }
+    });
+
+    test("early login pushes retain their acknowledgement wake", async () => {
+        const h = harness(15_000);
+        try {
+            const started = h.session.start(); await h.settle(); burst(h, 16);
+            h.reply(h.sent("login.login").reqId!, { code: ErrCode.OK, rid: 1, nonce: "n1" });
+            expect(await started).toBe(true); await h.settle();
+            expect(h.sent("login.ping").body?.recv).toBe(16);
+        } finally { h.session.close(); }
+    });
+
+    test("an early pong still validates its captured downstream count", async () => {
+        const h = harness(15_000);
+        try {
+            await h.login(); burst(h, 16); await h.settle();
+            h.reply(h.sent("login.ping").reqId!, { sent: 999 }); await h.settle();
+            expect(h.session.nonce).toBeNull();
+            expect(h.writes.filter(w => w.packet.name === "login.login")).toHaveLength(2);
+        } finally { h.session.close(); }
+    });
+
+    test("closing cancels the under-budget acknowledgement wait", async () => {
+        const h = harness(15_000);
+        await h.login(); burst(h, 8); h.session.close(); await h.settle();
+        expect(pings(h)).toHaveLength(0);
+    });
+});
+
 describe("client.session 登录", () => {
     test("登录成功后记下凭据，下行计数从 0 开始", async () => {
         const h = harness();

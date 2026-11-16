@@ -94,6 +94,10 @@ export class SessionClient {
     private _rid: unknown = null;
     private _nonce: unknown = null;
     private _recv = 0; // 已收到的计数内下行包数，必须和服务端的 sent 严格相等
+    private receivedBytes = 0;
+    private pingReceived = 0;
+    private pingBytes = 0;
+    private progressWake?: () => void;
     // 只在这里置 0。重连、续接、完整重登都不重置，见义务 1
     private nextReqId = 0;
     private pending = new Map<number, Pending>();
@@ -227,17 +231,32 @@ export class SessionClient {
         }
     }
 
+    private progressDue(): boolean {
+        return this._recv - this.pingReceived >= 16 || this.receivedBytes - this.pingBytes >= 8192;
+    }
+
+    private countReceived(bytes: Uint8Array): void {
+        this._recv += 1;
+        this.receivedBytes += bytes.length;
+        if (this._online && this.progressDue()) this.progressWake?.();
+    }
+
+    private markProgress(): void {
+        this.pingReceived = this._recv;
+        this.pingBytes = this.receivedBytes;
+    }
+
     private handle(bytes: Uint8Array): void {
         const r = this.opts.codec.dispatch(bytes);
         if (r === null) {
             // 解不开码也要计数：服务端发出时计了数，漏数一个 recv 就永久落后
             // sent 一位，而且不报错（义务 2）
-            this._recv += 1;
+            this.countReceived(bytes);
             return;
         }
         if (r.type === "request") {
             // 服务端推送，计数内
-            this._recv += 1;
+            this.countReceived(bytes);
             try {
                 this.opts.onPush?.(r.name, r.args);
             } catch {
@@ -253,12 +272,12 @@ export class SessionClient {
             // 服务端两份都计了，这里漏数一个，recv 就永久落后 sent 一位。
             // 丢掉的这份一定是计数内的：握手类请求的 pending 条目在 resendPending /
             // failPending 里已经显式清过，而它们的响应从不进重放缓冲，不可能被重放
-            this._recv += 1;
+            this.countReceived(bytes);
             return;
         }
         this.pending.delete(r.session);
         if (!UNCOUNTED_RESPONSE.has(p.name)) {
-            this._recv += 1;
+            this.countReceived(bytes);
         }
         p.resolve({ body: r.args ?? null, received: this._recv });
     }
@@ -305,6 +324,8 @@ export class SessionClient {
         if (this._nonce == null || this._rid == null) {
             return false;
         }
+        // Resume itself acknowledges this prefix; later replay remains pending.
+        this.markProgress();
         const resp = await this.request<HandshakeResp>(
             "login.resume",
             { rid: this._rid, nonce: this._nonce, recv: this._recv },
@@ -316,6 +337,7 @@ export class SessionClient {
         }
         this._nonce = resp.nonce; // 轮换后的新凭据
         this._online = true;
+        if (this.progressDue()) this.progressWake?.();
         // resp.sent 是服务端已发出的包数，(recv, sent] 这些包正在重放过来，
         // 收到就自然对上；响应和重放之间没有顺序保证，这里不能等、也不用等（义务 5）
         this.resendPending();
@@ -334,6 +356,8 @@ export class SessionClient {
             return false;
         }
         this._recv = 0;
+        this.receivedBytes = 0;
+        this.markProgress();
         this.failPending();
         const resp = await this.request<HandshakeResp>("login.login", param, this.handshakeTimeoutMs);
         if (!resp || resp.code !== ErrCode.OK) {
@@ -343,6 +367,7 @@ export class SessionClient {
         this._rid = resp.rid ?? null;
         this._nonce = resp.nonce ?? null;
         this._online = true;
+        if (this.progressDue()) this.progressWake?.();
         this.notifyState("online");
         return true;
     }
@@ -419,16 +444,19 @@ export class SessionClient {
     private async heartbeat(): Promise<void> {
         let misses = 0;
         while (!this.closed) {
-            await this.sleep(this.pingIntervalMs);
+            if (!this._online || !this.progressDue()) await this.sleep(this.pingIntervalMs, true);
             if (this.closed || !this._online) {
                 continue;
             }
             const conn = this.conn;
+            // Only this loop sends pings. Arrivals during a request coalesce.
+            this.markProgress();
             const reply = await this.requestReply(
                 "login.ping",
                 { recv: this._recv },
-                this.pingIntervalMs,
+                this.handshakeTimeoutMs,
             );
+            if (this.conn !== conn || !this._online) { misses = 0; continue; }
             const resp = reply?.body as HandshakeResp | null | undefined;
             if (resp && reply) {
                 misses = 0;
@@ -449,7 +477,7 @@ export class SessionClient {
     }
 
     /** 可被 close() 立刻叫醒的 sleep，避免悬挂定时器拖住事件循环 */
-    private sleep(ms: number): Promise<void> {
+    private sleep(ms: number, progress = false): Promise<void> {
         return new Promise<void>((resolve) => {
             let done = false;
             const finish = () => {
@@ -459,10 +487,12 @@ export class SessionClient {
                 done = true;
                 clearTimeout(timer);
                 this.wakers.delete(finish);
+                if (this.progressWake === finish) this.progressWake = undefined;
                 resolve();
             };
             const timer = setTimeout(finish, ms);
             this.wakers.add(finish);
+            if (progress) this.progressWake = finish;
         });
     }
 }
