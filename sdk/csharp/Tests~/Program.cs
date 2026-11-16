@@ -296,12 +296,66 @@ internal static partial class Program
             await Test("a decoded response does not wait for the send continuation", ReplyBeforeSendContinuation);
             await Test("handshake timeout ends waiting during an active send", TimeoutActiveSend);
             await Test("real TCP concurrent sessions recover through rejected logins and partial replies", SocketSessionRecovery);
+            await Test("reconnect abandons a credential task that ignores connection cancellation", async () =>
+            {
+                var server = new Server();
+                var stalled = new TaskCompletionSource<Dictionary<string, object>>(TaskCreationOptions.RunContinuationsAsynchronously);
+                int calls = 0;
+                var options = CallbackOptions(server);
+                options.LoginParameters = _ => Interlocked.Increment(ref calls) == 1 ? stalled.Task : Task.FromResult(new Dictionary<string, object> { ["rid"] = 1L });
+                using var client = new SessionClient(options);
+                var starting = client.StartAsync();
+                await Until(() => Volatile.Read(ref calls) == 1);
+                client.Reconnect();
+                await Until(() => client.Online);
+                Check(await starting && calls == 2 && server.Logins == 1, "fresh connection logs in without the cancelled credential task");
+                stalled.TrySetResult(new Dictionary<string, object> { ["rid"] = 99L });
+                await Task.Delay(30);
+                Check(client.Online && server.Logins == 1, "late credentials cannot log in on the abandoned connection");
+                await TestTasks.WaitAsync(client.CloseAsync(), TimeSpan.FromSeconds(1));
+            });
+            await Test("close ends a cancelled credential wait even if its task never completes", async () =>
+            {
+                var server = new Server();
+                var stalled = new TaskCompletionSource<Dictionary<string, object>>(TaskCreationOptions.RunContinuationsAsynchronously);
+                int calls = 0;
+                var options = CallbackOptions(server);
+                options.LoginParameters = _ => { Interlocked.Increment(ref calls); return stalled.Task; };
+                using var client = new SessionClient(options);
+                var starting = client.StartAsync();
+                await Until(() => Volatile.Read(ref calls) == 1);
+                await TestTasks.WaitAsync(client.CloseAsync(), TimeSpan.FromSeconds(1));
+                Check(!await starting && client.Diagnostics.Supervisor == "stopped", "closed supervisor does not wait on external credentials");
+                stalled.TrySetException(new InvalidOperationException("late provider failure"));
+            });
+            await Test("close ends an endpoint resolver task that ignores lifetime cancellation", async () =>
+            {
+                var server = new Server();
+                var stalled = new TaskCompletionSource<IReadOnlyList<Uri>>(TaskCreationOptions.RunContinuationsAsynchronously);
+                int calls = 0;
+                var options = CallbackOptions(server);
+                options.ResolveEndpoints = _ => { Interlocked.Increment(ref calls); return stalled.Task; };
+                using var client = new SessionClient(options);
+                var starting = client.StartAsync();
+                await Until(() => Volatile.Read(ref calls) == 1);
+                await TestTasks.WaitAsync(client.CloseAsync(), TimeSpan.FromSeconds(1));
+                Check(!await starting && server.Logins == 0, "closed supervisor never connects from late endpoints");
+                stalled.TrySetResult(new[] { new Uri("tcp://unused:1") });
+            });
             Console.WriteLine("All C# SDK checks passed");
             return 0;
         }
         catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
     }
 
+    private static SessionOptions CallbackOptions(Server server) => new SessionOptions
+    {
+        Codec = server.Codec, Transport = server,
+        ResolveEndpoints = _ => Task.FromResult<IReadOnlyList<Uri>>(new[] { new Uri("tcp://test:1") }),
+        LoginParameters = _ => Task.FromResult(new Dictionary<string, object> { ["rid"] = 1L }),
+        HandshakeTimeout = TimeSpan.FromMilliseconds(100),
+        ReconnectDelay = TimeSpan.FromMilliseconds(10),
+    };
     private sealed class Codec : IProtocolCodec
     {
         public Action Forgetting;
