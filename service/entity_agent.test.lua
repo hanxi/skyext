@@ -87,6 +87,9 @@ local function harness(opts)
     local fake_session = {}
     function fake_session.init(manager)
         t.expect(manager).to.equal(fake_mgr)
+        if opts.session_init then
+            opts.session_init()
+        end
     end
     function fake_session.key(gate_node, fd)
         return gate_node .. "/" .. tostring(fd)
@@ -247,6 +250,9 @@ local function harness(opts)
     end
     local env = setmetatable({
         require = function(name)
+            if opts.before_require then
+                opts.before_require(name)
+            end
             return imports[name] or require(name)
         end,
     }, { __index = _G })
@@ -258,6 +264,119 @@ local function harness(opts)
     end
     return h
 end
+
+t.describe("entity_agent startup ingress", function()
+    t.it("holds requests before start and during yielding module initialization", function()
+        local entered, release = {}, {}
+        local loading = false
+        local h = harness({
+            manual_start = true,
+            before_require = function(name)
+                if name == "entity_handler.role" then
+                    loading = true
+                    skynet.wakeup(entered)
+                    skynet.wait(release)
+                end
+            end,
+        })
+        local replies = {}
+        skynet.fork(function()
+            replies.early = table.pack(h.CMD.bind_session(7, "gate", GATE, 1))
+        end)
+        skynet.sleep(1)
+        t.expect(next(h.bound)).to.be_nil()
+        local started = false
+        skynet.fork(function()
+            h.CMD.start(h.start_conf)
+            started = true
+        end)
+        if not loading then
+            skynet.wait(entered)
+        end
+        skynet.fork(function()
+            replies.during = table.pack(h.CMD.entity_call(7, "change", "after-start"))
+        end)
+        skynet.sleep(1)
+        t.expect(replies).to.equal({})
+        t.expect(h.events).to.equal({})
+        skynet.wakeup(release)
+        while not replies.early or not replies.during do
+            skynet.sleep(1)
+        end
+        t.expect(started).to.equal(true)
+        t.expect(replies.early).to.equal(table.pack(errcode.OK, "nonce-1"))
+        t.expect(replies.during).to.equal(table.pack(true, "after-start", nil, 3))
+        t.expect(h.bound["gate/1"]).to.equal(h.entity)
+    end)
+
+    t.it("does not expose an entity manager before session initialization completes", function()
+        local entered, release = {}, {}
+        local initializing = false
+        local h = harness({
+            manual_start = true,
+            session_init = function()
+                initializing = true
+                skynet.wakeup(entered)
+                skynet.wait(release)
+            end,
+        })
+        skynet.fork(function()
+            h.CMD.start(h.start_conf)
+        end)
+        if not initializing then
+            skynet.wait(entered)
+        end
+        t.expect(h.loaded_handler).to.equal(h.handler)
+        local result
+        skynet.fork(function()
+            result = table.pack(h.CMD.bind_session(7, "gate", GATE, 2))
+        end)
+        skynet.sleep(1)
+        t.expect(result).to.be_nil()
+        t.expect(next(h.bound)).to.be_nil()
+        skynet.wakeup(release)
+        while not result do
+            skynet.sleep(1)
+        end
+        t.expect(result).to.equal(table.pack(errcode.OK, "nonce-2"))
+    end)
+
+    t.it("wakes queued and later requests with the initialization failure", function()
+        local h = harness({
+            manual_start = true,
+            before_require = function(name)
+                if name == "entity_handler.role" then
+                    error("handler initialization failed")
+                end
+            end,
+        })
+        local replies = {}
+        skynet.fork(function()
+            replies.bind = table.pack(pcall(h.CMD.bind_session, 7, "gate", GATE, 1))
+        end)
+        skynet.fork(function()
+            replies.call = table.pack(pcall(h.CMD.entity_call, 7, "change", "invalid"))
+        end)
+        skynet.sleep(1)
+        t.expect(function()
+            h.CMD.start(h.start_conf)
+        end).to
+            .throw("handler initialization failed")
+        while not replies.bind or not replies.call do
+            skynet.sleep(1)
+        end
+        for _, result in pairs(replies) do
+            t.expect(result[1]).to.equal(false)
+            t.expect(result[2]).to.match("handler initialization failed")
+        end
+        t.expect(function()
+            h.CMD.activate(7)
+        end).to
+            .throw("handler initialization failed")
+        t.expect(next(h.bound)).to.be_nil()
+        t.expect(h.events).to.equal({})
+    end)
+end)
 
 t.describe("entity_agent serialized ingress", function()
     t.it("checks membership inside the entity queue before delivering a shared broadcast packet", function()

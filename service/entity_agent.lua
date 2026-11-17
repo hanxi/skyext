@@ -18,6 +18,18 @@ local session
 local g_data_modules = {}
 
 local CMD = {}
+local start_state = "pending"
+local start_error
+local start_waiters = {}
+
+local function await_start()
+    if start_state == "pending" or start_state == "starting" then
+        local co = coroutine.running()
+        start_waiters[#start_waiters + 1] = co
+        skynet.wait(co)
+    end
+    assert(start_state == "ready", start_error or "entity agent not ready")
+end
 
 local function module_names(modules)
     local names = {}
@@ -332,8 +344,7 @@ function CMD.channel_push(members, key, packet)
     end
 end
 
-function CMD.start(conf)
-    assert(not entitymgr, "entity agent already started")
+local function initialize(conf)
     local modules_path = conf.modules_path
     local data_order = {}
 
@@ -373,6 +384,22 @@ function CMD.start(conf)
     log.info("entity_agent started", "type", type_name, "index", agent_index, "modules", module_names(conf.modules))
 end
 
+function CMD.start(conf)
+    assert(start_state == "pending", "entity agent already started")
+    start_state = "starting"
+    local ok, err = xpcall(initialize, debug.traceback, conf)
+    start_state = ok and "ready" or "failed"
+    start_error = err
+    local waiters = start_waiters
+    start_waiters = {}
+    for _, co in ipairs(waiters) do
+        skynet.wakeup(co)
+    end
+    if not ok then
+        error(err, 0)
+    end
+end
+
 skynet.start(function()
     skynet.register(types.format_agent_service_name(type_name, agent_index))
 
@@ -380,5 +407,16 @@ skynet.start(function()
         session = require "skyext.entity.session"
     end
 
+    -- Registration precedes start, and module/session initialization can yield.
+    -- Requests may already arrive through configured placement fallback. Wait
+    -- for the complete initialization, without serializing ready entities.
+    for command, f in pairs(CMD) do
+        if command ~= "start" then
+            CMD[command] = function(...)
+                await_start()
+                return f(...)
+            end
+        end
+    end
     cmd_api.dispatch(CMD)
 end)
