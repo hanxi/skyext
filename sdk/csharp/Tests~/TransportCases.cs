@@ -49,7 +49,8 @@ internal static class TransportCases
                 using var cancelled = new CancellationTokenSource();
                 var incoming = connection.ReceiveAsync(cancelled.Token);
                 cancelled.Cancel();
-                if (disposeAfterCancellation) connection.Dispose();
+                if (disposeAfterCancellation)
+                    connection.Dispose();
                 await ExpectEnded(incoming, "receive cancellation, dispose=" + disposeAfterCancellation);
             });
         }
@@ -79,14 +80,21 @@ internal static class TransportCases
     });
     private static void Assert(bool value, string message)
     {
-        if (!value) throw new Exception(message);
+        if (!value)
+            throw new Exception(message);
     }
     private static async Task ExpectEnded(Task operation, string message)
     {
-        try { await TestTasks.WaitAsync(operation, TimeSpan.FromSeconds(2)); }
+        try
+        {
+            await TestTasks.WaitAsync(operation, TimeSpan.FromSeconds(2));
+        }
         catch (TimeoutException error) { throw new Exception(message + " left its receive pending", error); }
         catch (Exception error) when (error is IOException || error is SocketException ||
-            error is ObjectDisposedException || error is OperationCanceledException) { return; }
+            error is ObjectDisposedException || error is OperationCanceledException)
+        {
+            return;
+        }
         throw new Exception(message + " returned a successful incomplete frame");
     }
     private static async Task WithPeer(Func<ITransportConnection, NetworkStream, Task> test)

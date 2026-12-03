@@ -113,7 +113,7 @@ jobs:
         cli="$GITHUB_WORKSPACE/bin/skyext"
         "$cli" --help | grep -F '用法: ./bin/skyext'
         "$cli" test --help | grep -F -- '--match TEXT'
-        "$cli" generate --help | grep -F 'generate <proto|schema>'
+        "$cli" generate --help | grep -F 'generate <proto|schema|client csharp>'
         "$cli" package --help | grep -F 'package framework <platform>'
         "$cli" test --match "no matching tests" "$GITHUB_WORKSPACE/lualib/skyext/errcode.test.lua" | grep -Fx 'No test files found.'
         if "$cli" unknown-command >/dev/null 2>&1; then
@@ -149,7 +149,7 @@ jobs:
       run: |
         $checks = @{
           'skyext-cli-help.txt' = './bin/skyext'
-          'skyext-cli-generate.txt' = 'generate <proto|schema>'
+          'skyext-cli-generate.txt' = 'generate <proto|schema|client csharp>'
           'skyext-cli-package.txt' = 'package framework <platform>'
           'skyext-cli-test.txt' = 'No test files found.'
           'skyext-cli-unknown.txt' = 'unknown-command'
@@ -227,7 +227,7 @@ jobs:
           ./bin/skyext --help > /tmp/skyext-cli-help.txt
           grep -F '用法: ./bin/skyext' /tmp/skyext-cli-help.txt
           ./bin/skyext generate --help > /tmp/skyext-cli-generate.txt
-          grep -F 'generate <proto|schema>' /tmp/skyext-cli-generate.txt
+          grep -F 'generate <proto|schema|client csharp>' /tmp/skyext-cli-generate.txt
           ./bin/skyext package --help > /tmp/skyext-cli-package.txt
           grep -F 'package framework <platform>' /tmp/skyext-cli-package.txt
           ./bin/skyext test --match "no matching tests" lualib/skyext/errcode.test.lua > /tmp/skyext-cli-test.txt

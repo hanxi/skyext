@@ -70,14 +70,21 @@ internal static partial class Program
                         if (request.Name == "login.login" || request.Name == "login.resume")
                         {
                             bool allowed = Available;
-                            if (!allowed) Interlocked.Increment(ref Rejected);
-                            body = new Dictionary<string, object> {
-                                ["code"] = allowed ? 0L : 22L, ["rid"] = 1L, ["nonce"] = new byte[16] };
+                            if (!allowed)
+                                Interlocked.Increment(ref Rejected);
+                            body = new Dictionary<string, object>
+                            {
+                                ["code"] = allowed ? 0L : 22L,
+                                ["rid"] = 1L,
+                                ["nonce"] = new byte[16]
+                            };
                         }
-                        else body = new Dictionary<string, object> { ["ok"] = 1L };
+                        else
+                            body = new Dictionary<string, object> { ["ok"] = 1L };
                         var payload = Codec.Response(id, body);
                         var frame = new byte[payload.Length + 2];
-                        frame[0] = (byte)(payload.Length >> 8); frame[1] = (byte)payload.Length;
+                        frame[0] = (byte)(payload.Length >> 8);
+                        frame[1] = (byte)payload.Length;
                         Array.Copy(payload, 0, frame, 2, payload.Length);
                         if (Partial && request.Name == "echo")
                         {
@@ -86,7 +93,8 @@ internal static partial class Program
                             await stream.WriteAsync(frame, 0, 3).ConfigureAwait(false);
                             Interlocked.Increment(ref PartialReplies);
                         }
-                        else await stream.WriteAsync(frame, 0, frame.Length).ConfigureAwait(false);
+                        else
+                            await stream.WriteAsync(frame, 0, frame.Length).ConfigureAwait(false);
                     }
                 }
                 catch (Exception error) when (error is IOException || error is SocketException || error is ObjectDisposedException) { }
@@ -94,8 +102,10 @@ internal static partial class Program
         }
         public void Dispose()
         {
-            stop.Cancel(); listener.Stop();
-            foreach (var socket in sockets) socket.Dispose();
+            stop.Cancel();
+            listener.Stop();
+            foreach (var socket in sockets)
+                socket.Dispose();
         }
         internal async Task Drain()
         {
@@ -108,7 +118,8 @@ internal static partial class Program
     {
         using var first = new SocketPeer();
         using var second = new SocketPeer();
-        using var a = first.Client(); using var b = second.Client();
+        using var a = first.Client();
+        using var b = second.Client();
         var started = await TestTasks.WaitAsync(Task.WhenAll(a.StartAsync(), b.StartAsync()), TimeSpan.FromSeconds(5));
         Check(started[0] && started[1], "both real TCP sessions log in");
         var status = a.Diagnostics;
@@ -117,13 +128,17 @@ internal static partial class Program
         {
             first.Partial = second.Partial = true;
             int x = first.PartialReplies, y = second.PartialReplies;
-            var pendingA = a.RequestAsync("echo"); var pendingB = b.RequestAsync("echo");
+            var pendingA = a.RequestAsync("echo");
+            var pendingB = b.RequestAsync("echo");
             await WaitSocketState(() => first.PartialReplies > x && second.PartialReplies > y,
                 a, b, "partial replies at cycle " + iteration);
             first.Available = second.Available = false;
-            x = first.Rejected; y = second.Rejected;
-            a.InvalidateNonce(); b.InvalidateNonce();
-            a.Reconnect(); b.Reconnect();
+            x = first.Rejected;
+            y = second.Rejected;
+            a.InvalidateNonce();
+            b.InvalidateNonce();
+            a.Reconnect();
+            b.Reconnect();
             await WaitSocketState(() => first.Rejected >= x + 3 && second.Rejected >= y + 3,
                 a, b, "rejected logins at cycle " + iteration);
             first.Partial = second.Partial = false;
@@ -139,11 +154,15 @@ internal static partial class Program
         Check(a.Diagnostics.Closing && a.Diagnostics.Supervisor == "stopped" &&
             !a.Diagnostics.Online && a.Diagnostics.PendingRequests == 0, "diagnostics observe fully drained close");
         Check(status.Online && !status.Closing, "diagnostics snapshots cannot change after capture");
-        await first.Drain(); await second.Drain();
+        await first.Drain();
+        await second.Drain();
     }
     private static async Task WaitSocketState(Func<bool> ready, SessionClient first, SessionClient second, string label)
     {
-        try { await Until(ready); }
+        try
+        {
+            await Until(ready);
+        }
         catch (Exception error)
         {
             throw new Exception(label + "; first=" + SocketState(first) + "; second=" + SocketState(second), error);

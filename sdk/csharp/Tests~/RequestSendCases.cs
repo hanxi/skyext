@@ -11,7 +11,8 @@ internal static partial class Program
     private static async Task CancelActiveSend()
     {
         var server = new Server { HoldBusiness = true };
-        var gate = SendGate(); server.BusinessSend = gate.Task;
+        var gate = SendGate();
+        server.BusinessSend = gate.Task;
         using var client = server.Client();
         Check(await client.StartAsync(), "login");
         using var cancellation = new CancellationTokenSource();
@@ -31,7 +32,8 @@ internal static partial class Program
     private static async Task CancelQueuedSend()
     {
         var server = new Server { HoldBusiness = true };
-        var gate = SendGate(); server.BusinessSend = gate.Task;
+        var gate = SendGate();
+        server.BusinessSend = gate.Task;
         using var client = server.Client();
         Check(await client.StartAsync(), "login");
         var active = client.RequestAsync("echo");
@@ -52,12 +54,16 @@ internal static partial class Program
     private static async Task ReplyBeforeSendContinuation()
     {
         var server = new Server();
-        var gate = SendGate(); server.BusinessSend = gate.Task;
+        var gate = SendGate();
+        server.BusinessSend = gate.Task;
         using var client = server.Client();
         Check(await client.StartAsync(), "login");
         var request = client.RequestAsync("echo");
         bool completed;
-        try { completed = await Task.WhenAny(request, Task.Delay(300)) == request; }
+        try
+        {
+            completed = await Task.WhenAny(request, Task.Delay(300)) == request;
+        }
         finally { gate.TrySetResult(true); await client.CloseAsync(); }
         Check(completed && (await request).Integer("ok") == 1,
             "decoded reply must not wait for a delayed send continuation");
@@ -66,11 +72,15 @@ internal static partial class Program
     private static async Task TimeoutActiveSend()
     {
         var server = new Server { HoldLoginReply = true };
-        var gate = SendGate(); server.LoginSend = gate.Task;
+        var gate = SendGate();
+        server.LoginSend = gate.Task;
         using var client = server.Client(reconnectDelay: TimeSpan.FromSeconds(30));
         var starting = client.StartAsync();
         bool completed;
-        try { completed = await Task.WhenAny(starting, Task.Delay(500)) == starting; }
+        try
+        {
+            completed = await Task.WhenAny(starting, Task.Delay(500)) == starting;
+        }
         finally { gate.TrySetResult(true); await client.CloseAsync(); }
         Check(completed && !await starting, "handshake timeout must not wait for its send");
     }

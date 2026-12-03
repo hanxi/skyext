@@ -60,7 +60,10 @@ internal static partial class Program
                 var absent = T_payload.FromWire(new Dictionary<string, object>());
                 Check(!absent.id.HasValue && absent.ToWire().Count == 0, "DTO optional field absence");
                 bool strict = false;
-                try { T_payload.FromWire(new Dictionary<string, object> { ["id"] = 1.5 }); }
+                try
+                {
+                    T_payload.FromWire(new Dictionary<string, object> { ["id"] = 1.5 });
+                }
                 catch (InvalidCastException) { strict = true; }
                 Check(strict, "DTO rejects floating point integer conversion");
                 return Task.CompletedTask;
@@ -264,7 +267,8 @@ internal static partial class Program
                 var server = new Server();
                 using var client = server.Client();
                 Check(await client.StartAsync(), "login");
-                server.Codec.Decoding = packet => {
+                server.Codec.Decoding = packet =>
+                {
                     if (server.Codec.Requests[packet.Session].Name == "login.resume")
                     {
                         server.Codec.Decoding = null;
@@ -282,7 +286,8 @@ internal static partial class Program
             {
                 var server = new Server();
                 using var client = server.Client();
-                server.Codec.Decoding = packet => {
+                server.Codec.Decoding = packet =>
+                {
                     server.Codec.Decoding = null;
                     client.InvalidateNonce();
                 };
@@ -353,7 +358,8 @@ internal static partial class Program
 
     private static SessionOptions CallbackOptions(Server server) => new SessionOptions
     {
-        Codec = server.Codec, Transport = server,
+        Codec = server.Codec,
+        Transport = server,
         ResolveEndpoints = _ => Task.FromResult<IReadOnlyList<Uri>>(new[] { new Uri("tcp://test:1") }),
         LoginParameters = _ => Task.FromResult(new Dictionary<string, object> { ["rid"] = 1L }),
         HandshakeTimeout = TimeSpan.FromMilliseconds(100),
@@ -437,7 +443,8 @@ internal static partial class Program
                 {
                     Push(connection);
                 }
-                for (int i = 0; i < BurstBeforeLogin; ++i) Push(connection);
+                for (int i = 0; i < BurstBeforeLogin; ++i)
+                    Push(connection);
 
                 if (!HoldLoginReply)
                     connection.Reply(id, new Dictionary<string, object> { ["code"] = RejectLogin ? 22L : 0L, ["rid"] = 1L, ["nonce"] = new byte[16] });
@@ -445,7 +452,11 @@ internal static partial class Program
             else if (request.Name == "login.resume")
             {
                 Interlocked.Increment(ref Resumes);
-                if (BreakResume) { connection.Dispose(); return; }
+                if (BreakResume)
+                {
+                    connection.Dispose();
+                    return;
+                }
                 if (Replay && ReplayFirst)
                 {
                     Push(connection);
@@ -501,11 +512,22 @@ internal static partial class Program
         private bool closed;
         public volatile bool IgnoreReceiveCancellationAndDisposal;
         public int Disposals, ReadsFinished;
-        public bool HasPendingRead { get { lock (sync) return reader != null; } }
+        public bool HasPendingRead
+        {
+            get
+            {
+                lock (sync)
+                    return reader != null;
+            }
+        }
         public void FailRead(Exception error)
         {
             TaskCompletionSource<byte[]> waiting;
-            lock (sync) { waiting = reader; reader = null; }
+            lock (sync)
+            {
+                waiting = reader;
+                reader = null;
+            }
             waiting?.TrySetException(error);
         }
         public Connection(Server server)
@@ -520,7 +542,8 @@ internal static partial class Program
             {
                 waiting = reader;
                 reader = null;
-                if (waiting == null) queue.Enqueue(bytes);
+                if (waiting == null)
+                    queue.Enqueue(bytes);
             }
             waiting?.TrySetResult(bytes);
         }
@@ -537,8 +560,10 @@ internal static partial class Program
             TaskCompletionSource<byte[]> waiting;
             lock (sync)
             {
-                if (closed) throw new EndOfStreamException();
-                if (queue.TryDequeue(out var bytes)) return bytes;
+                if (closed)
+                    throw new EndOfStreamException();
+                if (queue.TryDequeue(out var bytes))
+                    return bytes;
                 reader = waiting = new TaskCompletionSource<byte[]>();
             }
             try
@@ -556,7 +581,8 @@ internal static partial class Program
                 closed = true;
                 Interlocked.Increment(ref Disposals);
                 waiting = IgnoreReceiveCancellationAndDisposal ? null : reader;
-                if (!IgnoreReceiveCancellationAndDisposal) reader = null;
+                if (!IgnoreReceiveCancellationAndDisposal)
+                    reader = null;
             }
             waiting?.TrySetException(new EndOfStreamException());
         }

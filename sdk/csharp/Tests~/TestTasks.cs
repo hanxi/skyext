@@ -24,7 +24,8 @@ internal static class TestTasks
         while (offset < bytes.Length)
         {
             int size = await stream.ReadAsync(bytes, offset, bytes.Length - offset);
-            if (size == 0) throw new EndOfStreamException();
+            if (size == 0)
+                throw new EndOfStreamException();
             offset += size;
         }
     }

@@ -100,11 +100,16 @@ namespace Skyext.Client
             {
                 lock (sync)
                 {
-                    return new SessionDiagnostics {
-                        Supervisor = supervisorStage, Reader = readerStage, Sender = senderStage,
+                    return new SessionDiagnostics
+                    {
+                        Supervisor = supervisorStage,
+                        Reader = readerStage,
+                        Sender = senderStage,
                         SupervisorTask = run?.Status.ToString() ?? "not-started",
                         SupervisorFault = run?.Exception?.GetBaseException().GetType().Name,
-                        Online = online, Closing = closed, PendingRequests = pending.Count,
+                        Online = online,
+                        Closing = closed,
+                        PendingRequests = pending.Count,
                         ConnectionCancelled = connectionStop?.IsCancellationRequested ?? false,
                     };
                 }
@@ -286,7 +291,10 @@ namespace Skyext.Client
             }
             // The supervisor can drain and dispose this cycle after we detach
             // it above. In that case there is no remaining work to cancel.
-            try { cancellation?.Cancel(); }
+            try
+            {
+                cancellation?.Cancel();
+            }
             catch (ObjectDisposedException) { }
             current.Dispose();
             Notify(() => StateChanged?.Invoke(SessionState.Offline));
@@ -472,7 +480,8 @@ namespace Skyext.Client
 
         private static async Task<T> AwaitOperation<T>(Task<T> task, CancellationToken cancellation)
         {
-            if (task == null) throw new InvalidOperationException("Session operation returned no task");
+            if (task == null)
+                throw new InvalidOperationException("Session operation returned no task");
             var cancelled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             using (cancellation.Register(() => cancelled.TrySetResult(true)))
             {
@@ -518,7 +527,8 @@ namespace Skyext.Client
                         // An explicit full-login request may invalidate the
                         // nonce after this response was decoded but before its
                         // continuation runs. Never restore that incarnation.
-                        if (nonceVersion != version) return false;
+                        if (nonceVersion != version)
+                            return false;
                         nonce = reply.Body.Bytes("nonce");
                         online = connection != null;
                     }
@@ -555,7 +565,8 @@ namespace Skyext.Client
                 // An accepted socket may close before the resume reply (e.g. a
                 // forwarding endpoint whose upstream is down). Retry on a new
                 // connection; never discard the incarnation on a dead one.
-                if (connection == null || cancellation.IsCancellationRequested || nonceVersion != version) return false;
+                if (connection == null || cancellation.IsCancellationRequested || nonceVersion != version)
+                    return false;
                 nonce = null;
                 received = 0;
                 receivedBytes = 0;
@@ -577,7 +588,8 @@ namespace Skyext.Client
 
             lock (sync)
             {
-                if (nonceVersion != version) return false;
+                if (nonceVersion != version)
+                    return false;
                 roleId = login.Body.Integer("rid");
                 nonce = login.Body.Bytes("nonce");
                 online = connection != null;
@@ -592,7 +604,10 @@ namespace Skyext.Client
             while (!cancellation.IsCancellationRequested)
             {
                 Task signal;
-                lock (sync) { signal = progress.Task; }
+                lock (sync)
+                {
+                    signal = progress.Task;
+                }
                 using (var timer = CancellationTokenSource.CreateLinkedTokenSource(cancellation))
                 {
                     var idle = Task.Delay(options.PingInterval, timer.Token);
@@ -603,7 +618,8 @@ namespace Skyext.Client
                 long count;
                 lock (sync)
                 {
-                    if (connection != current || !online) return;
+                    if (connection != current || !online)
+                        return;
                     count = received;
                     // One in-flight ping; arrivals during it coalesce into the next wake.
                     MarkProgress();

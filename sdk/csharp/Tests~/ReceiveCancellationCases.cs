@@ -8,7 +8,10 @@ internal static partial class Program
 {
     private static async Task ReceiveDeadline(SessionClient client, Task task)
     {
-        try { await TestTasks.WaitAsync(task, TimeSpan.FromSeconds(2)); }
+        try
+        {
+            await TestTasks.WaitAsync(task, TimeSpan.FromSeconds(2));
+        }
         catch (TimeoutException error)
         {
             var d = client.Diagnostics;
